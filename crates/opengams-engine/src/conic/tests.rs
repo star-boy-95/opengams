@@ -416,6 +416,17 @@ fn disconnected_feasible_block_with_quadratic_equality_confirms() {
             "{bad} (auto): {a_out}"
         );
     }
+    // Binary-input cancellation mismatch: binary64 evaluates 0.3 - 0.1 - 0.19999999999999998
+    // to 0, whereas Clarabel's decimal-rational Poly has minimum +2e-10; Clarabel must refuse.
+    let mismatch = run_with(
+        "variables x, z, u; equations o, bad; o.. z =e= sqr(x - 1);
+         bad.. 1e7*(sqr(u) + 0.3 - 0.1 - 0.19999999999999998) =e= 0;
+         model m /all/; solve m using qcp min z;",
+    );
+    assert!(
+        mismatch["error"]["kind"] == "SolverError" || mismatch["solves"][0]["model_status"] != 2,
+        "decimal/binary mismatch must not confirm under Clarabel: {mismatch}"
+    );
 
     // Reversed bounds within 1e-9 must never panic in disconnected separation.
     let rev_active = run_with(
@@ -566,6 +577,68 @@ fn tiny_gap_and_open_side_duals_are_verified_rationally() {
         sol_open.model_status != 2 || (sol_open.objective.unwrap_or(0.) + 0.01).abs() < 1e-4,
         "must not confirm wrong objective at 0: {sol_open:?}"
     );
+
+    // 3) z =e= 1 + sqr(1e-200*(x - 10)): exact gap at x=0 is 1e-398, which
+    //    underflows to 0.0 in f64; must still refute x=0 in exact Q.
+    let p_under = Problem {
+        cols: vec![col("z", ninf, inf), col("x", -100., 100.)],
+        rows: vec![row(
+            "o",
+            "e",
+            vec![
+                C(0),
+                N(1.),
+                N(1e-200),
+                C(1),
+                N(10.),
+                B(Sub),
+                B(Mul),
+                F("sqr"),
+                B(Add),
+                B(Sub),
+            ],
+        )],
+        ..Problem::default()
+    };
+    let m_under = Model::new(&p_under, &s, limits_of(&p_under, &s).unwrap().unwrap()).unwrap();
+    let clk = clock(&p_under);
+    assert!(
+        m_under.refuted(&[1., 0.], &[], &s, &clk).is_some(),
+        "must refute x=0 on 1 + sqr(1e-200*(x-10))"
+    );
+    let out_under = run_with(
+        "variables x, z; x.lo=-100; x.up=100; equation o; o.. z =e= 1 + sqr(1e-200*(x - 10));
+         model m /all/; solve m using qcp min z;",
+    );
+    let su = &out_under["solves"][0];
+    let xu = su["primal"][1].as_f64().unwrap_or(f64::NAN);
+    assert!(
+        out_under["error"]["kind"] == "SolverError"
+            || su["model_status"] != 2
+            || (xu - 10.).abs() < 1e-5,
+        "must not confirm wrong point on underflowed objective: {out_under}"
+    );
+
+    // 4) Coupled QPs with > 64 free columns (80-var coupled chain & 80-period
+    //    inventory): exact rational open-side cancellation must confirm (2, 1) under Clarabel.
+    for src in [
+        "set t /t1*t80/;
+         variables x(t), z;
+         equations o;
+         o.. z =e= sqr(x('t1') - 3) + sum(t$(ord(t) > 1), sqr(x(t) - x(t-1) - 0.1));
+         model m /all/; solve m using qcp min z;",
+        "set t /t1*t80/;
+         variables inv(t), prod(t), z;
+         equations o, bal(t);
+         bal(t).. inv(t) =e= inv(t-1) + prod(t) - 1;
+         o.. z =e= sum(t, sqr(prod(t)) + 0.5*sqr(inv(t)));
+         model m /all/; solve m using qcp min z;",
+    ] {
+        let out = run_with(src);
+        let sc = &out["solves"][0];
+        assert_eq!(sc["model_status"], 2, "{src}: {out}");
+        assert_eq!(sc["solve_status"], 1, "{src}: {out}");
+    }
 }
 
 #[test]

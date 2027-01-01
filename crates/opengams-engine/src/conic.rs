@@ -11,7 +11,7 @@ use crate::error::{Diagnostic, Result, decided};
 use crate::generate::Problem;
 use crate::rational::Q;
 use crate::results::Solution;
-use num_traits::{ToPrimitive, Zero};
+use num_traits::{Signed, ToPrimitive, Zero};
 use opengams_native::Limits;
 use opengams_native::conic::{Cone, Conic, End, Point};
 use quadratic::{Poly, Reading};
@@ -62,6 +62,9 @@ struct Clock {
 impl Clock {
     fn left(&self) -> f64 {
         (self.seconds - self.started.elapsed().as_secs_f64()).max(0.)
+    }
+    fn expired(&self) -> bool {
+        self.left() == 0.
     }
     fn until(&self, seconds: f64) -> Instant {
         Instant::now() + Duration::from_secs_f64(self.left().clamp(0., seconds))
@@ -577,28 +580,44 @@ struct Split {
     inactive_rows: Vec<usize>,
 }
 
-/// Exact directed-interval check that an inactive row holds at `x`.
-fn exact_inactive_row(p: &Problem, r: &crate::generate::Row, x: &[f64]) -> bool {
+/// Exact check that an inactive row holds at `x` under BOTH binary-input
+/// directed intervals (`written_range`) and the decimal-rational `Poly`.
+fn exact_inactive_row(
+    p: &Problem,
+    r: &crate::generate::Row,
+    poly: Option<&Poly>,
+    x: &[f64],
+) -> bool {
     if r.sense == "n" {
         return r.evaluate(x).is_some();
     }
     let Some([lo, hi]) = crate::proof::written_range(p, r, x) else {
         return false;
     };
+    let Some(q) = poly.and_then(|poly| poly.value(x)) else {
+        return false;
+    };
     match r.sense {
-        "e" => lo == 0. && hi == 0.,
-        "l" => hi <= 0.,
-        "g" => lo >= 0.,
+        "e" => lo == 0. && hi == 0. && q.is_zero(),
+        "l" => hi <= 0. && !q.is_positive(),
+        "g" => lo >= 0. && !q.is_negative(),
         _ => false,
     }
 }
 
 /// Prove an inactive polynomial equality has an exact real root in `[lo, up]`
-/// of its uniquely-occurring column `col` via directed-interval IVT.
-fn exact_ivt_equality(p: &Problem, r: &crate::generate::Row, x: &mut [f64], col: usize) -> bool {
+/// of its uniquely-occurring column `col` via IVT under both binary-input
+/// `written_range` and the decimal-rational `Poly`.
+fn exact_ivt_equality(
+    p: &Problem,
+    r: &crate::generate::Row,
+    poly: &Poly,
+    x: &mut [f64],
+    col: usize,
+) -> bool {
     use crate::algebra::Step;
     use crate::arithmetic::Op;
-    if exact_inactive_row(p, r, x) {
+    if exact_inactive_row(p, r, Some(poly), x) {
         return true;
     }
     let continuous = r.expression.iter().enumerate().all(|(k, step)| match step {
@@ -620,11 +639,16 @@ fn exact_ivt_equality(p: &Problem, r: &crate::generate::Row, x: &mut [f64], col:
             return false;
         }
         x[col] = x_lo;
-        let r1 = crate::proof::written_range(p, r, x);
+        let (r1, q1) = (crate::proof::written_range(p, r, x), poly.value(x));
         x[col] = x_hi;
-        let r2 = crate::proof::written_range(p, r, x);
+        let (r2, q2) = (crate::proof::written_range(p, r, x), poly.value(x));
         x[col] = base;
-        matches!((r1, r2), (Some([lo1, hi1]), Some([lo2, hi2])) if (hi1 <= 0. && lo2 >= 0.) || (lo1 >= 0. && hi2 <= 0.))
+        matches!(
+            (r1, r2, q1, q2),
+            (Some([lo1, hi1]), Some([lo2, hi2]), Some(q1), Some(q2))
+                if (hi1 <= 0. && lo2 >= 0. && !q1.is_positive() && !q2.is_negative())
+                    || (lo1 >= 0. && hi2 <= 0. && !q1.is_negative() && !q2.is_positive())
+        )
     };
     if bracket(x) {
         return true;
@@ -637,7 +661,7 @@ fn exact_ivt_equality(p: &Problem, r: &crate::generate::Row, x: &mut [f64], col:
             x[col] = next;
         }
     }
-    exact_inactive_row(p, r, x) || bracket(x)
+    exact_inactive_row(p, r, Some(poly), x) || bracket(x)
 }
 
 fn separate_connected(p: &Problem, bounds: &[(f64, f64)]) -> Option<Split> {
@@ -683,6 +707,24 @@ fn separate_connected(p: &Problem, bounds: &[(f64, f64)]) -> Option<Split> {
     {
         return None;
     }
+    // Parse every inactive row as an exact decimal-rational Poly so binary and
+    // decimal coefficient semantics must both agree before separating.
+    let cols: Vec<_> = bounds
+        .iter()
+        .map(|&(lo, up)| crate::generate::Column {
+            lo,
+            up,
+            ..crate::generate::Column::default()
+        })
+        .collect();
+    let mut inactive_polys: Vec<Option<Poly>> = vec![None; m];
+    for &i in &inactive_rows {
+        let (poly, reading) = Poly::read(p, &p.rows[i], bounds, &cols).ok()?;
+        if reading == Reading::Rounded {
+            return None;
+        }
+        inactive_polys[i] = Some(poly);
+    }
     let clamped_zero = |j: usize| 0f64.clamp(bounds[j].0, bounds[j].1);
     let inactive_bounds_ok = |x: &[f64]| {
         p.cols
@@ -695,7 +737,7 @@ fn separate_connected(p: &Problem, bounds: &[(f64, f64)]) -> Option<Split> {
             && p.rows.iter().enumerate().all(|(i, r)| {
                 active_row[i]
                     || (r.sense == "n" && row_cols[i].iter().any(|&j| active_col[j]))
-                    || exact_inactive_row(p, r, x)
+                    || exact_inactive_row(p, r, inactive_polys[i].as_ref(), x)
             })
     };
     let try_init = || -> Option<Vec<f64>> {
@@ -750,7 +792,8 @@ fn separate_connected(p: &Problem, bounds: &[(f64, f64)]) -> Option<Split> {
             }
         }
         for &i in &inactive_rows {
-            if defining_col[i].is_some() || exact_inactive_row(p, &p.rows[i], &init) {
+            let poly = inactive_polys[i].as_ref()?;
+            if defining_col[i].is_some() || exact_inactive_row(p, &p.rows[i], Some(poly), &init) {
                 continue;
             }
             let r = &p.rows[i];
@@ -758,7 +801,12 @@ fn separate_connected(p: &Problem, bounds: &[(f64, f64)]) -> Option<Split> {
                 return None;
             }
             let [lo, hi] = crate::proof::written_range(p, r, &init)?;
-            let miss = if r.sense == "l" { hi } else { -lo };
+            let qv = poly.value(&init)?.to_f64()?;
+            let miss = if r.sense == "l" {
+                hi.max(qv)
+            } else {
+                (-lo).max(-qv)
+            };
             if !miss.is_finite() || miss <= 0. || miss > 1e-6 {
                 return None;
             }
@@ -779,7 +827,7 @@ fn separate_connected(p: &Problem, bounds: &[(f64, f64)]) -> Option<Split> {
                 {
                     let old = init[j];
                     init[j] = next;
-                    if exact_inactive_row(p, r, &init) {
+                    if exact_inactive_row(p, r, Some(poly), &init) {
                         return true;
                     }
                     init[j] = old;
@@ -799,10 +847,11 @@ fn separate_connected(p: &Problem, bounds: &[(f64, f64)]) -> Option<Split> {
                     return None;
                 }
             } else if let Some(col) = defining_col[i] {
-                if !exact_ivt_equality(p, r, &mut init, col) {
+                let poly = inactive_polys[i].as_ref()?;
+                if !exact_ivt_equality(p, r, poly, &mut init, col) {
                     return None;
                 }
-            } else if !exact_inactive_row(p, r, &init) {
+            } else if !exact_inactive_row(p, r, inactive_polys[i].as_ref(), &init) {
                 return None;
             }
         }

@@ -245,7 +245,8 @@ impl Model<'_> {
             }
             residual.push(slope);
         }
-        if open_bad.is_empty() || open_bad.len() > 64 {
+        const MAX_CANCEL: usize = 1024;
+        if open_bad.is_empty() || open_bad.len() > MAX_CANCEL {
             return None;
         }
         let (p_lo, p_hi, curved, clamped) = self.slack_price_bounds(objective, e);
@@ -258,7 +259,7 @@ impl Model<'_> {
         while let Some(j) = stack.pop() {
             for &k in e.curvature.get(&j).into_iter().flat_map(|r| r.keys()) {
                 if self.bounds[k].0 != self.bounds[k].1 && target_set.insert(k) {
-                    if target_set.len() > 64 {
+                    if target_set.len() > MAX_CANCEL {
                         return None;
                     }
                     stack.push(k);
@@ -273,7 +274,7 @@ impl Model<'_> {
                 && !clamped[j]
             {
                 target_set.insert(j);
-                if target_set.len() > 64 {
+                if target_set.len() > MAX_CANCEL {
                     return None;
                 }
             }
@@ -361,7 +362,7 @@ impl Model<'_> {
             Vec::<(usize, Vec<Q>)>::with_capacity(r),
         );
         for (var, col) in candidates {
-            if clock.left() == 0. {
+            if clock.expired() {
                 return None;
             }
             let mut v = col.clone();
@@ -403,7 +404,7 @@ impl Model<'_> {
         if basis_vars.len() < r {
             return None;
         }
-        let z = solve_dense_q(&basis_cols, &rhs)?;
+        let z = solve_dense_q(&basis_cols, &rhs, clock)?;
         let (mut new_prices, mut new_step, mut price_changed) =
             (prices_q.to_vec(), step.clone(), false);
         for (var, dz) in basis_vars.into_iter().zip(z) {
@@ -614,24 +615,36 @@ impl Model<'_> {
         best
     }
 
-    /// Magnitude of the variable part of the objective at `x`, ignoring any
-    /// additive constant. Returns None for a constant objective.
-    fn objective_scale(&self, x: &[f64]) -> Option<f64> {
+    /// Exact rational magnitude of the variable part of the objective at `x`,
+    /// ignoring any additive constant. Returns `Ok(None)` for a constant
+    /// objective and `Err(())` if any term cannot be bounded rationally.
+    fn objective_scale_q(&self, x: &[f64]) -> Result<Option<Q>, ()> {
         if self.objective.linear.is_empty() && self.objective.quadratic.is_empty() {
-            return None;
+            return Ok(None);
         }
-        let mut scale = 0f64;
+        let mut scale = Q::zero();
         for (&j, c) in &self.objective.linear {
-            if let Some(v) = float(c) {
-                scale = scale.max(v.abs() * x[j].abs().max(1.));
+            if c.is_zero() {
+                continue;
+            }
+            let xj = Q::from_float(x[j].abs().max(1.)).ok_or(())?;
+            let term = c.abs() * xj;
+            if term > scale {
+                scale = term;
             }
         }
         for (&[i, j], c) in &self.objective.quadratic {
-            if let Some(v) = float(c) {
-                scale = scale.max(v.abs() * x[i].abs().max(1.) * x[j].abs().max(1.));
+            if c.is_zero() {
+                continue;
+            }
+            let xi = Q::from_float(x[i].abs().max(1.)).ok_or(())?;
+            let xj = Q::from_float(x[j].abs().max(1.)).ok_or(())?;
+            let term = c.abs() * xi * xj;
+            if term > scale {
+                scale = term;
             }
         }
-        Some(scale)
+        Ok((!scale.is_zero()).then_some(scale))
     }
 
     /// Why the point is not a proven optimum. The model is convex, so its
@@ -649,39 +662,83 @@ impl Model<'_> {
             None => return Some("the check for an unlimited objective was inconclusive".into()),
         }
         let value = self.sign * x[0];
-        let mut size = value.abs().max(1.);
+        let Some(mut size_q) = Q::from_float(value.abs().max(1.)) else {
+            return Some("the objective scale cannot be represented rationally".into());
+        };
+        let mut tiny_unit_q = Q::one();
         let mut tiny_unit = 1.0_f64;
-        if let Some(var_scale) = self.objective_scale(x) {
-            let detected = match crate::auglag::ObjectiveScale::detect(self.p, x) {
+        let Ok(var_scale_opt) = self.objective_scale_q(x) else {
+            return Some("the objective scale cannot be represented rationally".into());
+        };
+        if let Some(var_scale_q) = var_scale_opt {
+            let var_f = var_scale_q.to_f64();
+            if !var_f.is_some_and(f64::is_normal) {
+                return Some("the objective scale cannot be represented in floating point".into());
+            }
+            let detected_q = match crate::auglag::ObjectiveScale::detect(self.p, x) {
                 crate::auglag::ObjectiveUnits::Plateau => {
                     return Some("the objective is too flat to confirm the point".into());
                 }
-                crate::auglag::ObjectiveUnits::Small(unit) => 1. / unit.factor,
-                crate::auglag::ObjectiveUnits::Ordinary => 1.,
+                crate::auglag::ObjectiveUnits::Small(unit) => {
+                    let Some(q) = Q::from_float(1. / unit.factor).filter(|q| q.is_positive())
+                    else {
+                        return Some("the objective scale cannot be represented rationally".into());
+                    };
+                    q
+                }
+                crate::auglag::ObjectiveUnits::Ordinary => Q::one(),
             };
-            let small = var_scale.min(detected);
-            if small < 1. {
-                tiny_unit = small;
-                size = small;
+            let small_q = if var_scale_q < detected_q {
+                var_scale_q
+            } else {
+                detected_q
+            };
+            if small_q < Q::one() {
+                tiny_unit = small_q.to_f64().unwrap_or(0.);
+                tiny_unit_q = small_q.clone();
+                size_q = small_q;
             }
         }
+        let q_frac = |num: i64, den: i64| Q::from_integer(num.into()) / Q::from_integer(den.into());
         let given_optca = self.p.options.get("optca").copied();
-        let absolute = given_optca.map_or(1e-9 * tiny_unit, |v| {
-            if v <= 1e-9 { v.max(0.) * tiny_unit } else { v }
-        });
+        let absolute_q = match given_optca {
+            None => q_frac(1, 1_000_000_000) * &tiny_unit_q,
+            Some(v) if v <= 1e-9 => {
+                let Some(vq) = Q::from_float(v.max(0.)) else {
+                    return Some("the tolerance cannot be represented rationally".into());
+                };
+                vq * &tiny_unit_q
+            }
+            Some(v) => {
+                let Some(vq) = Q::from_float(v) else {
+                    return Some("the tolerance cannot be represented rationally".into());
+                };
+                vq
+            }
+        };
         let relative = self
             .p
             .options
             .get("optcr")
             .copied()
             .map_or(1e-6, |v| v.max(0.));
-        let allowed = if absolute == 0. && relative == 0. {
-            1e-8 * size
+        let allowed_q = if absolute_q.is_zero() && relative == 0. {
+            q_frac(1, 100_000_000) * &size_q
         } else {
-            absolute.max(relative.max(1e-5) * size)
+            let Some(rq) = Q::from_float(relative.max(1e-5)) else {
+                return Some("the tolerance cannot be represented rationally".into());
+            };
+            let rel_q = rq * &size_q;
+            if absolute_q > rel_q {
+                absolute_q
+            } else {
+                rel_q
+            }
         };
+        let allowed = allowed_q.to_f64().unwrap_or(0.);
         // Strip the additive constant and evaluate the candidate objective
-        // rationally so a large constant cannot mask a tiny optimality gap.
+        // rationally so a large constant cannot mask a tiny optimality gap,
+        // and compare directly in `Q` to avoid f64 underflow.
         let shifted = Poly {
             constant: Q::zero(),
             linear: self.objective.linear.clone(),
@@ -690,22 +747,26 @@ impl Model<'_> {
         let Some(value_q) = shifted.value(x) else {
             return Some("the objective value cannot be evaluated rationally".into());
         };
-        let ok = |b: &Q| (&value_q - b).to_f64().is_some_and(|g| g.abs() <= allowed);
+        let ok = |b: &Q| (&value_q - b).abs() <= allowed_q;
         // Without a defining row the objective is a column of the model.
         let bound = self.best_bound(&shifted, x, prices, clock, ok);
-        let gap = bound.and_then(|b| (&value_q - b).to_f64());
-        let can_cut = tiny_unit >= 1e-6 && value.abs() * f64::EPSILON <= 1e-3 * allowed;
-        if gap.is_some_and(|gap| gap.abs() <= allowed)
+        let gap_q = bound.map(|b| &value_q - b);
+        let can_cut =
+            tiny_unit >= 1e-6 && allowed > 0. && value.abs() * f64::EPSILON <= 1e-3 * allowed;
+        if gap_q.as_ref().is_some_and(|g| g.abs() <= allowed_q)
             || (can_cut
-                && gap.is_none_or(|gap| gap > 0.)
+                && gap_q.as_ref().is_none_or(Signed::is_positive)
                 && self.unbeaten(x, allowed, s, clock) == Some(true))
         {
             return None;
         }
-        Some(match gap {
-            Some(gap) => {
-                format!("the gap of {gap:.3e} to the bound exceeds the tolerance {allowed:.3e}")
-            }
+        Some(match gap_q {
+            Some(g) => match g.to_f64().filter(|v| *v != 0. && v.is_finite()) {
+                Some(gf) => {
+                    format!("the gap of {gf:.3e} to the bound exceeds the tolerance {allowed:.3e}")
+                }
+                None => "the exact rational gap to the bound exceeds the tolerance".into(),
+            },
             None => "the prices give no bound of the objective".into(),
         })
     }
@@ -972,8 +1033,9 @@ impl Model<'_> {
 }
 
 /// Solve a small exact rational linear system `B * z = rhs` where `cols[c]` is
-/// column `c` of `B` (`r x r`). Returns `None` if singular or bit sizes grow.
-fn solve_dense_q(cols: &[Vec<Q>], rhs: &[Q]) -> Option<Vec<Q>> {
+/// column `c` of `B` (`r x r`). Returns `None` if singular, bit sizes grow, or
+/// the clock expires.
+fn solve_dense_q(cols: &[Vec<Q>], rhs: &[Q], clock: &Clock) -> Option<Vec<Q>> {
     let r = rhs.len();
     let mut a: Vec<Vec<Q>> = (0..r)
         .map(|row| cols.iter().map(|c| c[row].clone()).collect())
@@ -981,6 +1043,9 @@ fn solve_dense_q(cols: &[Vec<Q>], rhs: &[Q]) -> Option<Vec<Q>> {
     let mut b = rhs.to_vec();
     let keep = |q: &Q| crate::proof::form::small(q).then_some(());
     for k in 0..r {
+        if clock.expired() {
+            return None;
+        }
         let piv = (k..r).find(|&i| !a[i][k].is_zero())?;
         a.swap(k, piv);
         b.swap(k, piv);
@@ -1004,6 +1069,9 @@ fn solve_dense_q(cols: &[Vec<Q>], rhs: &[Q]) -> Option<Vec<Q>> {
     }
     let mut z = vec![Q::zero(); r];
     for i in (0..r).rev() {
+        if clock.expired() {
+            return None;
+        }
         let mut sum = b[i].clone();
         for j in (i + 1)..r {
             if !a[i][j].is_zero() && !z[j].is_zero() {
