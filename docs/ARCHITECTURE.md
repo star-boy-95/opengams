@@ -1,8 +1,28 @@
 # OpenGAMS Architecture
 
-This page is for developers. It describes how OpenGAMS is built: its compilation and execution pipeline, solver-independent IR, automatic differentiation engine, verification gates, data exchange layers, and security boundaries.
+This page is for developers. It describes how OpenGAMS is built: its Rust default engine, Python wrapper and reference fallback, solver-independent IR, automatic differentiation engine, verification gates, data exchange layers, and security boundaries.
 
-## High-Level Pipeline
+## Rust Engine (Default since 0.8.0)
+
+Since `v0.8.0`, OpenGAMS executes GAMS programs in its Rust engine by default (`packages/opengams-fast`), falling back to the Python engine (`opengams/`) only for unsupported features or platforms without a prebuilt wheel:
+
+```text
+crates/
+├── opengams-engine/     # Portable Rust GAMS frontend, sparse runtime, AD tape, verification & built-in solvers
+│   └── src/
+│       ├── proof/       # Exact rational LP/MIP/QCP proofs, directed MPFR feasibility & uncertainty bounds
+│       ├── nonlinear/   # Local optimality, sparse inertia/curvature (local/), Newton/CNS, exact.rs, drifted.rs
+│       ├── auglag/      # Built-in pure-Rust augmented-Lagrangian NLP solver, units & objective scaling
+│       └── mcp/         # Semismooth Newton MCP solver, Markowitz sparse LU & complementarity certificates
+├── opengams-native/     # Native C bridges (HiGHS, IPOPT, Clarabel, optional vector math, MPFR)
+└── STATUS.md            # Rust engine developer handoff, build flags & design invariants
+packages/
+└── opengams-fast/       # PyO3 / maturin Python bindings shipping the Rust engine wheel
+```
+
+See [RUST_ENGINE.md](RUST_ENGINE.md) for user-facing behavior and limits, [crates/STATUS.md](../crates/STATUS.md) for build/parity commands and internal invariants, and [NLP_CERTIFICATION_PLAN.md](NLP_CERTIFICATION_PLAN.md) for the `0.8.1`+ independent NLP certification and refactoring plan.
+
+## High-Level Pipeline (Python Wrapper & Reference Engine)
 
 ```mermaid
 flowchart TD
