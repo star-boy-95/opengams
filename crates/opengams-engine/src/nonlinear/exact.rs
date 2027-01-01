@@ -1841,6 +1841,12 @@ fn in_own_units(p: &Problem, s: &Solve, c: &Candidate, asked: Asked, seconds: f6
     system.limit.seconds = seconds;
     system.brief = asked.brief;
     system.tiny = tiny;
+    // A small level hides the curvature of its column, and then the check
+    // below stays open. The numbers as written can prove it for all at once.
+    let until = std::time::Instant::now();
+    let late = || until.elapsed().as_secs_f64() > 0.25 * seconds;
+    system.convex = !super::shape::convex(&q, &own)
+        && crate::proof::curvature::convex_objective(p, s.maximize, late);
     system.settled = true;
     let before = own.primal.clone();
     let verdict = system.verify(&q, &mut own, None);
@@ -2085,6 +2091,215 @@ pub(super) fn refined(p: &Problem, s: &Solve, first: Solution, seconds: f64) -> 
         return better;
     }
     found
+}
+
+/// Units so far from 1 hide slopes and curvature from absolute checks.
+const FOREIGN: f64 = 1e3;
+/// A gain by more than this part of the objective is no matter of digits.
+const CLEAR: f64 = 1e-4;
+
+/// A model with every quantity counted by its size at a point.
+struct BySize {
+    problem: Problem,
+    sizes: Sizes,
+    /// The point, as the model counts and by size.
+    at: Vec<f64>,
+    start: Vec<f64>,
+    scale: Option<ObjectiveScale>,
+    /// Whether a quantity or the objective is far from 1 as written.
+    foreign: bool,
+}
+
+impl BySize {
+    fn new(p: &Problem, s: &Solve, x: &[f64]) -> Option<Self> {
+        let (q, _, sizes) = own(p, s, x, true)?;
+        let unit = |j: usize| sizes.get(&j).copied().unwrap_or(1.);
+        let mut at = x.to_vec();
+        defined(p, &mut at);
+        let start: Vec<_> = at.iter().enumerate().map(|(j, x)| x / unit(j)).collect();
+        let size = start[0].abs();
+        let scale = match ObjectiveScale::detect(&q, &start) {
+            ObjectiveUnits::Small(scale) => Some(scale),
+            _ if size > 100. => ObjectiveScale::divided(&q, size),
+            _ => None,
+        };
+        let far = |u: f64| !(1. / FOREIGN..=FOREIGN).contains(&u);
+        let foreign = (1..start.len()).any(|j| at[j] != 0. && far(unit(j)))
+            || scale.as_ref().is_some_and(|scale| far(scale.factor));
+        Some(Self {
+            problem: q,
+            sizes,
+            at,
+            start,
+            scale,
+            foreign,
+        })
+    }
+}
+
+/// The same right after the first search, for quantities far from 1 as
+/// written. Every direction seems flat there, and the usual search for a
+/// saddle tries them all until the time is over. A point only counts if it is
+/// confirmed in every direction.
+pub(super) fn at_once(p: &Problem, s: &Solve, first: &Solution, seconds: f64) -> Option<Solution> {
+    let started = std::time::Instant::now();
+    let left = || seconds - started.elapsed().as_secs_f64();
+    if !matches!(
+        (first.model_status, first.solve_status),
+        (2, 1) | (7, 1 | 4)
+    ) || first.primal.len() != p.cols.len()
+        || crate::proof::constant_objective(p).is_some()
+        || seconds <= 0.
+        || !BySize::new(p, s, &first.primal)?.foreign
+    {
+        return None;
+    }
+    if let Some(found) = beside(p, s, first, left())
+        && !falls_short(p, s, &found.candidate)
+        && (off(p, &first.primal) || as_good(p, s, &found.candidate, &first.primal))
+        && let Some(mut better) = confirmed(p, s, found, true, left().max(0.))
+    {
+        better.solver = first.solver.clone();
+        return Some(better);
+    }
+    let copy = Solution {
+        primal: first.primal.clone(),
+        reduced: first.reduced.clone(),
+        duals: first.duals.clone(),
+        model_status: first.model_status,
+        solve_status: first.solve_status,
+        solver: first.solver.clone(),
+        iterations: first.iterations,
+        ..Default::default()
+    };
+    let other = carried_on(p, s, copy, left());
+    (other.model_status == 2 && other.primal != first.primal).then_some(other)
+}
+
+/// The end of the built-in solver, searched on from there with every
+/// quantity counted by its size. In decimals its absolute checks can accept
+/// a fit that has hardly begun. If the search still leads down, the first
+/// point is no optimum: the better one counts if it is confirmed as written,
+/// and otherwise there is no claim.
+pub(super) fn carried_on(p: &Problem, s: &Solve, first: Solution, seconds: f64) -> Solution {
+    let started = std::time::Instant::now();
+    let left = || seconds - started.elapsed().as_secs_f64();
+    let steps = p.options.get("iterlim").copied().unwrap_or(100_000.) - f64::from(first.iterations);
+    if !matches!(
+        (first.model_status, first.solve_status),
+        (2, 1) | (7, 1 | 4)
+    ) || first.primal.len() != p.cols.len()
+        || crate::proof::constant_objective(p).is_some()
+        || steps < 1.
+    {
+        return first;
+    }
+    let Some(BySize {
+        problem: mut q,
+        sizes,
+        at,
+        mut start,
+        scale,
+        foreign,
+    }) = BySize::new(p, s, &first.primal)
+    else {
+        return first;
+    };
+    let unit = |j: usize| sizes.get(&j).copied().unwrap_or(1.);
+    let open = first.model_status == 7;
+    if !open && !foreign {
+        return first;
+    }
+    // Without this check the claim of such a point means little.
+    let late = |mut first: Solution| {
+        if left() <= 0. && !open {
+            (first.model_status, first.solve_status) = (7, 3);
+        }
+        first
+    };
+    if left() <= 0. {
+        return late(first);
+    }
+    if let Some(scale) = scale {
+        start[0] *= scale.factor;
+        scale.apply(&mut q);
+    }
+    for (v, x) in q.cols.iter_mut().zip(&start) {
+        v.initial = *x;
+    }
+    q.options.insert("iterlim".into(), steps);
+    q.options.insert("reslim".into(), left());
+    let Ok(second) = crate::auglag::solve(&q, s) else {
+        return first;
+    };
+    let iterations = first.iterations.saturating_add(second.iterations);
+    if !matches!(second.model_status, 2 | 7) || second.primal.len() != p.cols.len() {
+        return late(first);
+    }
+    let mut x: Vec<_> = second
+        .primal
+        .iter()
+        .enumerate()
+        .map(|(j, x)| (x * unit(j)).max(p.cols[j].lo).min(p.cols[j].up))
+        .collect();
+    if !defined(p, &mut x) {
+        return first;
+    }
+    let sign = if s.maximize { -1. } else { 1. };
+    let gain = |x: &[f64]| sign * (at[0] - x[0]);
+    let clear = |x: &[f64]| gain(x) > CLEAR * at[0].abs().max(x[0].abs());
+    // A loss of 1e-15 instead of 0 is right. So a level has to move by more
+    // than digits as well, beside its start and its bounds.
+    let visible = |x: &[f64]| {
+        x.iter().zip(&at).zip(&p.cols).skip(1).any(|((a, b), v)| {
+            let known = [v.initial, v.lo, v.up].into_iter();
+            let known = known.filter(|v| v.is_finite()).map(f64::abs);
+            let size = known.fold(a.abs().max(b.abs()), f64::max);
+            (a - b).abs() > CLEAR * size
+        })
+    };
+    let some = gain(&x) > IDLE * at[0].abs().max(x[0].abs()) && visible(&x);
+    if !open && !some {
+        return late(first);
+    }
+    let better = |x: &[f64]| clear(x) && visible(x) && !is_bought(p, &at, x);
+    let mut refuted = better(&x);
+    let claim = Solution {
+        primal: x,
+        iterations,
+        ..Default::default()
+    };
+    if let Some(found) = beside(p, s, &claim, left())
+        && (open || gain(&found.candidate.primal) > 0.)
+        && !falls_short(p, s, &found.candidate)
+    {
+        refuted |= better(&found.candidate.primal);
+        if let Some(mut better) = confirmed(p, s, found, true, left().max(0.)) {
+            better.solver = first.solver.clone();
+            return better;
+        }
+    }
+    if !refuted {
+        return late(first);
+    }
+    // The search can leave a minimum for a better point far away, and it stays
+    // one. Counted by size, the usual check sees what the first one overlooked.
+    let asked = Asked {
+        brief: false,
+        strict: false,
+        moved: false,
+    };
+    let priced = (first.reduced.len(), first.duals.len()) == (p.cols.len(), p.rows.len());
+    let claim = local::reported(p, s, &first);
+    if !open && priced && in_own_units(p, s, &claim, asked, left().max(0.)) {
+        return first;
+    }
+    Solution {
+        model_status: 7,
+        solve_status: 4,
+        iterations,
+        ..first
+    }
 }
 
 /// Whether the point misses a row by more than a thousandth of its terms. A
@@ -2369,6 +2584,25 @@ fn beside_start(x: &[f64], start: &[f64]) -> bool {
     let each = x.iter().zip(start).skip(1).filter(|(a, b)| a != b);
     let change = |(a, b): (&f64, &f64)| (a - b).abs() / a.abs().max(b.abs());
     each.map(change).sum::<f64>() <= 0.1 * x.len() as f64
+}
+
+/// Whether a row is missed by a visible part of what its levels moved from the
+/// other point. Beside a fixed term of 1e16, a miss of 1 is only rounding, but
+/// all of a level of 1 that was given up for it.
+fn is_bought(p: &Problem, from: &[f64], x: &[f64]) -> bool {
+    p.rows.iter().filter(|r| r.sense != "n").any(|r| {
+        let moved = r.with_all_slopes(x, |_| {}).map(|at| {
+            let each = at
+                .gradient
+                .iter()
+                .map(|(&j, g)| (g * (x[j] - from[j])).abs());
+            each.fold(0., f64::max)
+        });
+        let miss = missed(p, r, x).zip(missed(p, r, from));
+        !miss
+            .zip(moved)
+            .is_some_and(|((new, old), all)| new <= old.max(CLEAR * all))
+    })
 }
 
 /// Whether every row holds up to this part of its own terms.
@@ -3775,6 +4009,76 @@ mod tests {
                 let ratio = share(1, 0.5, 1.) / share(3, 0.2, 4.);
                 assert!((ratio - 1.).abs() < 1e-6, "{unit:e} {solver}: {x:?}");
             }
+        }
+    }
+
+    #[test]
+    fn a_better_point_far_away_does_not_refute_a_minimum() {
+        // The bound of y2 holds this minimum. Counted by size, a search from
+        // there ends at a better point far away.
+        let found = solve(
+            "variables z,x0,x1,y0,y1,y2; equations o,ey0,ey1,ey2;
+             o.. z=e=1000.0+0.001*((2.3333333333333335)*(y1/1e9)*(y0/0.001)
+                 +(2.3333333333333335)*power(y1/1e9,2)+(0.2)*(y1/1e9)
+                 +(0.05)*(y0/0.001)*(y1/1e9)+(2)*power(x1/1e9,2)+(0.5)*power(x0,2));
+             ey0.. y0/0.001=e=(6.0)*power(x0,2)+(1.3333333333333333)*(x1/1e9)*(x0);
+             ey1.. y1/1e9=e=(-6.0)*power(x0,2);
+             ey2.. y2/1.0=e=(0.3)*power(y1/1e9,2)+(8.0)*(x1/1e9)*(y0/0.001)
+                 +(0.08)*(y1/1e9)*(x1/1e9)*(x0);
+             x1.lo=-1e9; x1.up=2e9; y0.lo=-1e3; y0.up=1e3; y1.up=5e8; y2.up=0.5;
+             option nlp=auglag; model m/all/; solve m using nlp min z;",
+        );
+        let Some(found) = found else { return };
+        assert_eq!(found["model_status"], 2, "{found}");
+        let z = found["objective"].as_f64().unwrap();
+        assert!((z - 999.9997340302).abs() < 1e-8, "{found}");
+    }
+
+    #[test]
+    fn a_fit_in_decimals_does_not_depend_on_the_unit() {
+        if !opengams_native::precise::available() {
+            return;
+        }
+        let run = |source: &str| {
+            let out = crate::run(&crate::Job {
+                source: source.into(),
+                ..Default::default()
+            });
+            out["solves"][0].clone()
+        };
+        // `auglag` also works without IPOPT, where nothing else is there.
+        // Moments of an AR(1): the exact answer has rho = 0.5.
+        for unit in ["1", "1e-2", "1e-3"] {
+            let out = run(&format!(
+                "variables rho,sig,loss; equation obj; scalar u /{unit}/;
+                 obj.. loss=e=sqr(sqr(sig)/(1-sqr(rho))-sqr(u))
+                     +sqr(sqr(sig)/(1-sqr(rho))*rho-0.5*sqr(u));
+                 rho.lo=0.001; rho.up=0.999; sig.lo=0.01*u; sig.up=100*u; rho.l=0.8; sig.l=5*u;
+                 option nlp=auglag; model m/all/; solve m using nlp min loss;"
+            ));
+            assert_eq!(out["model_status"], 2, "{unit}: {out}");
+            let names = out["columns"].as_array().unwrap();
+            let j = names.iter().position(|c| c[0] == "rho").unwrap();
+            let rho = out["primal"][j].as_f64().unwrap();
+            assert!((rho - 0.5).abs() < 1e-5, "{unit}: {out}");
+        }
+        // An impulse response. Its first quarter is 0 for all parameters.
+        for unit in ["1", "1e-3"] {
+            let out = run(&format!(
+                "set h/h0*h7/; scalar u /{unit}/; parameter irf(h)/h0 0.062,h1 -1.102,h2 -1.161,
+                 h3 -1.153,h4 -1.018,h5 -0.954,h6 -0.875,h7 -0.775/; irf(h)=irf(h)*u;
+                 variables a,r1,r2,m(h),loss; equations em(h),obj;
+                 em(h).. m(h)=e=a*(r1**(ord(h)-1)-r2**(ord(h)-1));
+                 obj.. loss=e=sum(h,sqr(m(h)-irf(h)))/card(h);
+                 r1.lo=0.7; r1.up=0.99; r2.lo=0.01; r2.up=0.7; r1.l=0.8; r2.l=0.5; a.l=-u;
+                 m.l(h)=a.l*(r1.l**(ord(h)-1)-r2.l**(ord(h)-1));
+                 option nlp=auglag; model k/all/; solve k using nlp min loss;"
+            ));
+            assert_eq!(out["model_status"], 2, "{unit}: {out}");
+            let names = out["columns"].as_array().unwrap();
+            let j = names.iter().position(|c| c[0] == "r1").unwrap();
+            let r1 = out["primal"][j].as_f64().unwrap();
+            assert!((r1 - 0.914740).abs() < 1e-4, "{unit}: {out}");
         }
     }
 }

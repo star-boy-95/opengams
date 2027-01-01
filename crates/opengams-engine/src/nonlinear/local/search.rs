@@ -559,10 +559,10 @@ mod tests {
              x.l=0.3; y.lo=-1e12; y.up=1e12;
              model m/all/; solve m using nlp min z;",
         );
-        assert!(
-            (model, solve) == (2, 1) && (z + 0.348076211).abs() < 1e-8,
-            "{z}"
-        );
+        // The built-in solver goes down that way at once, and claims nothing.
+        let open = (model, solve) == (6, 4) && !opengams_native::nonlinear::available();
+        let right = (model, solve) == (2, 1) && (z + 0.348076211).abs() < 1e-8;
+        assert!(right || open, "{model} {solve} {z}");
         // In units of 1e-6 that first step is as long as the range of a column.
         let (model, solve, z) = solved(
             "variables z,a,b,c,y; equations o,e,g,h;

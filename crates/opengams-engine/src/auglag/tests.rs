@@ -226,7 +226,7 @@ fn small_demand_is_not_a_free_relaxation() {
     let r = &out["solves"][0];
     assert_eq!(r["model_status"], 2, "{out}");
     assert!((r["objective"].as_f64().unwrap() - 5000. / 3.).abs() < 1e-8);
-    assert_eq!(out["state"]["models"]["m"]["results"]["iterusd"], 71.);
+    assert_eq!(out["state"]["models"]["m"]["results"]["iterusd"], 72.);
 }
 
 #[test]
@@ -239,8 +239,9 @@ fn rescale_nonlinear_balances_then_recheck_in_original_units() {
     );
     let r = &out["solves"][0];
     assert_eq!(r["model_status"], 2, "{out}");
-    assert!((r["objective"].as_f64().unwrap() - 1666.665611409696).abs() < 1e-6);
-    assert_eq!(out["state"]["models"]["m"]["results"]["iterusd"], 74.);
+    // The optimum to all digits, computed with 40 digits from its conditions.
+    assert!((r["objective"].as_f64().unwrap() - 1666.6656296298765).abs() < 1e-9);
+    assert_eq!(out["state"]["models"]["m"]["results"]["iterusd"], 76.);
 }
 
 #[test]
@@ -449,8 +450,10 @@ fn repeated_columns_accumulate_their_slope_before_unit_conversion() {
     );
     let r = &out["solves"][0];
     assert_eq!(r["model_status"], 2, "{out}");
-    assert!((r["reduced_costs"][1].as_f64().unwrap() + 111.46256923675537).abs() < 1e-4);
-    assert!((r["reduced_costs"][2].as_f64().unwrap() - 111.46271657943726).abs() < 1e-4);
+    // Both columns are inside their bounds, so at the optimum these are 0.
+    assert!((r["objective"].as_f64().unwrap() - 1666.6656296298765).abs() < 1e-9);
+    assert!(r["reduced_costs"][1].as_f64().unwrap().abs() < 1e-4);
+    assert!(r["reduced_costs"][2].as_f64().unwrap().abs() < 1e-4);
 }
 
 #[test]
@@ -780,6 +783,11 @@ fn a_saddle_is_left_for_the_minimum_beside_it() {
     // One bound turns the flat directions, and above 32 of them no pairs
     // were tried. Columns that share a term are tried in any case.
     for (n, bound, i, j) in [(17, 0., 3, 4), (60, -1., 1, 36), (600, 0., 3, 7)] {
+        // Without LAPACK, the listing says from 400 variables on that a
+        // saddle was not ruled out.
+        if n > 400 && !opengams_native::nonlinear::available() {
+            continue;
+        }
         let out = solve_source(&format!(
             "set i/1*{n}/; variables x(i),z; equation f; x.lo(i)=-1; x.up(i)=1;
              x.lo('{i}')={bound};

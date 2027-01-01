@@ -104,3 +104,18 @@ fn a_request_for_ipopt_names_the_missing_library() {
         assert!(out["error"]["message"].as_str().unwrap().starts_with(text));
     }
 }
+
+#[test]
+fn the_shares_of_a_portfolio_are_exact_when_its_variance_is_tiny() {
+    if !opengams_native::precise::available() {
+        return;
+    }
+    // The search ends 1.9e-6 of the variance above the least one. Some shares
+    // are so close to zero there that only the covariances as written prove
+    // that the objective is convex, and the better point follows from that.
+    let out = run(include_str!("portfolio.gms"));
+    let result = &out["solves"][0];
+    assert_eq!(result["model_status"], 2, "{out}");
+    let value = result["objective"].as_f64().unwrap();
+    assert!((value / 1.8640475369328837e-6 - 1.).abs() < 1e-9, "{out}");
+}

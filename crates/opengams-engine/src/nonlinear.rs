@@ -167,6 +167,8 @@ pub(crate) struct System {
     tiny: Option<usize>,
     /// The point is the end of the exact search, so nothing better follows.
     settled: bool,
+    /// Only the objective bends, and that is proven to be convex.
+    convex: bool,
     line: usize,
 }
 
@@ -285,6 +287,7 @@ impl System {
             hand_over: false,
             tiny: None,
             settled: false,
+            convex: false,
             line: s.line,
         })
     }
@@ -404,7 +407,8 @@ impl System {
         let (objective, sign) = problem.objective?;
         let curvature = self.graph.convex_curvature(x, &c.multipliers);
         // Without prices every model is convex, also one that is not solved.
-        let flat = || (!blurred(p, x) && shape::convex(p, c)).then(|| vec![0.; x.len()]);
+        let known = self.convex;
+        let flat = || (!blurred(p, x) && (known || shape::convex(p, c))).then(|| vec![0.; x.len()]);
         let curvature = curvature.or_else(flat)?;
         let mut gap = 0.;
         for (i, &m) in c.multipliers.iter().enumerate() {
@@ -910,6 +914,9 @@ pub(crate) fn solve_auglag(p: &Problem, s: &Solve) -> Result<Solution> {
     let left = || limit - started.elapsed().as_secs_f64();
     let mut found = crate::auglag::solve(p, s)?;
     let beats = |y: &Vec<f64>, found: &Solution| crate::auglag::beats(p, s, y, &found.primal);
+    if let Some(found) = exact::at_once(p, s, &found, 0.5 * left()) {
+        return Ok(found);
+    }
     let mut best = None;
     let mut next = p.clone();
     // The last pass only checks the point of the last restart.
@@ -1001,6 +1008,8 @@ pub(crate) fn solve_auglag(p: &Problem, s: &Solve) -> Result<Solution> {
             best.iterations = found.iterations;
             found = best;
         }
+        let found = dependent::built_in(p, s, &found, left()).unwrap_or(found);
+        let found = exact::carried_on(p, s, found, left());
         let found = sharp(p, s, found, || newton::attempt(p, s).solution);
         return Ok(if is_fixed(p) {
             at_bounds(p, s, found)
@@ -1657,7 +1666,7 @@ fn solution(
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::{Job, run};
     #[test]
@@ -1703,7 +1712,7 @@ mod tests {
         assert_eq!(out["solves"][0]["message"], TOO_FEW);
     }
     /// A model from its source, to be minimized over z.
-    pub(super) fn generated(source: &str) -> (Problem, Solve) {
+    pub(crate) fn generated(source: &str) -> (Problem, Solve) {
         let job = Job {
             source: format!("{source} model m/all/;"),
             ..Default::default()

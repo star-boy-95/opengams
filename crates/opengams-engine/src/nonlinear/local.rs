@@ -364,6 +364,12 @@ impl System {
         let mut solved = false;
         let mut unresolved = false;
         let mut lower = false;
+        // Without IPOPT there are no restarts. As after restarts that fail, only
+        // curvature in every direction can then confirm the point.
+        if !opengams_native::nonlinear::available() {
+            starts.clear();
+            returned = false;
+        }
         let mut starts = std::collections::VecDeque::from(starts);
         let mut onward = ONWARD;
         while let Some(start) = starts.pop_front() {
@@ -756,7 +762,8 @@ mod tests {
 
     #[test]
     fn an_infinite_curvature_at_a_bound_leaves_the_minimum() {
-        if !opengams_native::precise::available()
+        if !opengams_native::nonlinear::available()
+            || !opengams_native::precise::available()
             || opengams_native::dense::symmetric(vec![1.], 1).is_err()
         {
             return;
