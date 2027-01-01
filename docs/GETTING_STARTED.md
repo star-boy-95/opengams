@@ -10,7 +10,7 @@ What OpenGAMS supports, and where it differs from GAMS, is listed in the [featur
 
 Install OpenGAMS in a virtual environment, as shown in the [README](../README.md#install).
 
-Use Python 3.10 or newer. For CGE with Excel, run `pip install "opengams[ipopt,excel]"` and then `opengams doctor`. Check the engine, IPOPT and openpyxl lines. READY means the core works. `doctor` does not check the reader for old `.xls` files: if your project uses one, try to read it.
+Use Python 3.10 or newer. **We recommend `pip install "opengams[ipopt,excel]"`**, which adds IPOPT for nonlinear models and the Excel readers. Without IPOPT some nonlinear models stay open: in our tests, about 3 of 10 gravity models. Then run `opengams doctor`. Check the engine, IPOPT and openpyxl lines. READY means the core works. `doctor` does not check the reader for old `.xls` files: if your project uses one, try to read it.
 
 `pip install opengams` includes the matching `opengams-fast` package. The following *extras* are optional.
 
@@ -430,12 +430,27 @@ Usually you need not choose. OpenGAMS takes the first solver in this table that 
 ### If a nonlinear model does not solve
 
 - **Give starting values** (`x.l = ...`) near the solution, and bounds that keep `log(x)` or `1/x` away from zero.
-- **Use suitable units.** Choose units that keep typical quantities near one: state large ones in thousands or millions, and interest rates in percent. Very small units [can still cause wrong results](RUST_ENGINE.md#known-limits). OpenGAMS stores `.scale` but does not pass it to the solver. The built-in `auglag` often stops without a solution on models in large units; IPOPT handles more of them.
-- **Fix one price in an equilibrium model** (`w.fx = 1;`), if only relative prices matter. Without this numeraire every price level is a solution, and OpenGAMS sometimes reports `7 Intermediate Nonoptimal` for a right one. In an `MCP`, the equation paired with the fixed price is then not used. In a `CNS`, or an `NLP` with a dummy objective, set `m.holdfixed = 1;` (`m` is the model) and leave out the equation of one market, if the other equations imply it (Walras' law). Check after the solve that this market clears. [Tutorial 4](tutorials/04_mcp_equilibrium.md#2-general-equilibrium-with-a-tax) shows an example.
+- **Use suitable units.** Choose units in which most values are near 1: state large quantities in thousands or millions, and interest and tax rates in percent (`5` instead of `0.05`, with `/100` in the equations). Very small units [can still cause wrong results](RUST_ENGINE.md#known-limits). OpenGAMS stores `.scale` but does not pass it to the solver. The built-in `auglag` often stops without a solution on models in large units; IPOPT handles more of them.
+- **Fix one price in an equilibrium model** (`w.fx = 1;`), if only relative prices matter. Without this numeraire every price level is a solution, and OpenGAMS sometimes reports `7 Intermediate Nonoptimal` for a right one. **Do this above all if your accounts are rounded:** income and spending then differ a little, and without a fixed price no exact solution with normal prices exists. In an `MCP`, the equation paired with the fixed price is then not used. In a `CNS`, or an `NLP` with a dummy objective, set `m.holdfixed = 1;` (`m` is the model) and leave out the equation of one market, if the other equations imply it (Walras' law). Check after the solve that this market clears. [Tutorial 4](tutorials/04_mcp_equilibrium.md#2-general-equilibrium-with-a-tax) shows an example.
 - **Start every scenario from the base solution.** After a scenario without a solution, the next solve starts from its bad levels and can fail too. Solve the base once with `m.savepoint = 1;`, set it back to 0, and write `execute_loadpoint 'm_p.gdx';` before each scenario (`m` is the model).
-- **Raise the limits** (`option iterlim`, `option reslim`) if the solver status is 2 or 3.
+- **Raise the limits.** If the solver status is 3, the solve has reached its time limit: [raise `resLim`](#time-limit). If it is 2, raise `option iterLim`.
+- **Do not read a level that plays no role.** A variable that changes neither the objective nor another result can end at any value that the equations and bounds allow, also a very large one. Give it a small cost or fix it if you report it.
 
 How IPOPT and `auglag` work together, and how OpenGAMS checks an optimum, is described in the [feature list](FEATURE_SUPPORT.md#how-the-automatic-choice-solves-nonlinear-models).
+
+### Time limit
+
+**A solve may take 60 seconds unless you set another limit.** In GAMS the [default](https://www.gams.com/latest/docs/UG_GamsCall.html#GAMSAOreslim) is 10,000,000,000 seconds, which is no limit in practice, although a solver can have its own. A large model that needs minutes in GAMS can therefore stop here with solver status `3 Resource Interrupt`. Write the limit in seconds before the `solve` statement:
+
+```gams
+option resLim = 1000;
+```
+
+It holds for each solve that follows. For one model, write `m.resLim = 1000;`, and for one run add `--gams-arg reslim=1000` to the command. In our tests, economies with about 4,000 equations took from 3 to about 60 seconds, and those with 10,000 equations needed more than 60.
+
+### Large linear models
+
+`LP` and `MIP` models with thousands of rows solve best with coefficients between about 0.001 and 10,000. If a row is written in very small or very large units, such as 0.00001 or 100 million, the solver can end without an answer. Multiply or divide the whole row; its marginal then changes by the same factor. Or choose other units for the goods.
 
 ### What the model status means
 

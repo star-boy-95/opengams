@@ -170,7 +170,7 @@ An attribute `m.x` counts before the option `x`; assigning `NA` returns to the o
 
 | Name | As | Effect |
 |---|---|---|
-| `optCr`, `optCa`, `resLim`, `iterLim` | both | Passed to the solvers. SciPy has no iteration limit for `MIP`, GLPK none at all and no `optCa`; SciPy has no `optCa` either. For `scip`, `lp/iterlim` is a per-LP limit (not cumulative across nodes) |
+| `optCr`, `optCa`, `resLim`, `iterLim` | both | Passed to the solvers. `resLim` is [60 seconds](GETTING_STARTED.md#time-limit) for each solve unless you set it. SciPy has no iteration limit for `MIP`, GLPK none at all and no `optCa`; SciPy has no `optCa` either. For `scip`, `lp/iterlim` is a per-LP limit (not cumulative across nodes) |
 | `nodLim` | both | Limit of nodes for `bnb`, `minlp`, `highs`, `scipy`, `scip`, and `bonmin`; 0 means none was set (10,000 for the built-in solvers). `glpk` and `clarabel` ignore it |
 | `threads` | both | Threads of `highs` and `scip` (`parallel/maxnthreads` applies to SCIP's concurrent mode). The other solvers use one, or choose themselves |
 | `solveLink`, `holdFixed` | both | See [Asynchronous solves](#asynchronous-solves). `holdFixed` as an option is an extension |
