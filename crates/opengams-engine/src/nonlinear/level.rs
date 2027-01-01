@@ -276,25 +276,17 @@ fn without_zeros(p: &Problem, start: &[f64]) -> Problem {
             if r.pair.is_some_and(|j| !free(p, j)) {
                 continue;
             }
-            let Some(j) = (if let Some(a) = &r.affine {
-                let mut moves = a.terms.iter().filter(|(j, g)| free(&q, **j) && **g != 0.);
-                let (&j, _) = match moves.next() {
-                    Some(pair) => pair,
-                    None => continue,
-                };
+            // A row without a value at a point says nothing there, linear or not.
+            let only = |x: &[f64]| {
+                let at = r.evaluate(x)?;
+                let mut moves = at
+                    .gradient
+                    .iter()
+                    .filter(|(j, g)| free(&q, **j) && **g != 0.);
+                let (&j, _) = moves.next()?;
                 moves.next().is_none().then_some(j)
-            } else {
-                let only = |x: &[f64]| {
-                    let at = r.evaluate(x)?;
-                    let mut moves = at
-                        .gradient
-                        .iter()
-                        .filter(|(j, g)| free(&q, **j) && **g != 0.);
-                    let (&j, _) = moves.next()?;
-                    moves.next().is_none().then_some(j)
-                };
-                only(&points[0]).filter(|&j| only(&points[1]) == Some(j))
-            }) else {
+            };
+            let Some(j) = only(&points[0]).filter(|&j| only(&points[1]) == Some(j)) else {
                 continue;
             };
             let none = |x: &mut Vec<f64>| {
@@ -772,14 +764,7 @@ fn shrunk(p: &Problem, s: &Solve, start: &[f64], x: &[f64], zeros: bool) -> bool
 
 /// Whether the smallest values stand for 0, and the equations hold there.
 /// Beside the other values they may also have to be the only ones.
-fn nothing(
-    p: &Problem,
-    s: &Solve,
-    start: &[f64],
-    x: &[f64],
-    only: bool,
-    known_meets: bool,
-) -> bool {
+fn nothing(p: &Problem, s: &Solve, start: &[f64], x: &[f64], only: bool) -> bool {
     let small = |least: f64| {
         let each = x.iter().zip(&p.cols);
         let zero = |(y, v): (&f64, &Column)| y.abs() < least && v.lo <= 0. && v.up >= 0.;
@@ -787,8 +772,9 @@ fn nothing(
     };
     let mcp = s.kind == "mcp";
     // Far above the level of the start, rounding is more than the check
-    // allows. There no row may get worse.
-    let meets_x = known_meets || meets(p, s, x);
+    // allows. There no row may get worse. An accepted solution can be such a
+    // point too, if only the exact one beside it meets the equations.
+    let meets_x = meets(p, s, x);
     let far = !meets_x;
     let no_worse = |at: &[f64]| {
         p.rows.iter().all(|r| {
@@ -833,7 +819,7 @@ fn nothing(
 /// Whether a point only passes the check because its values are too small
 /// for it, and 0 is not what they stand for.
 fn empty(p: &Problem, s: &Solve, start: &[f64], x: &[f64]) -> bool {
-    shrunk(p, s, start, x, false) && !nothing(p, s, start, x, true, false)
+    shrunk(p, s, start, x, false) && !nothing(p, s, start, x, true)
 }
 
 /// A linear row as the difference of two sums that are positive at the start.
@@ -972,7 +958,7 @@ fn away(
     if solved(&first) && beside(p, s, until, start, x) {
         return first;
     }
-    let shrunk = is_shrunk && !nothing(p, s, start, x, true, solved(&first));
+    let shrunk = is_shrunk && !nothing(p, s, start, x, true);
     if solved(&first) && !shrunk {
         return first;
     }
@@ -1026,7 +1012,7 @@ fn away(
     if let Some(found) = near().or_else(|| LEAST.iter().find_map(second)) {
         return found;
     }
-    if solved(&first) && nothing(p, s, start, x, false, true) {
+    if solved(&first) && nothing(p, s, start, x, false) {
         return first;
     }
     withheld(first, SMALL)
@@ -1789,6 +1775,47 @@ mod tests {
                 assert_eq!(status, 16, "{source}");
                 assert!(x.iter().all(|v| v.abs() < 1e-3), "{x:?}");
             }
+        }
+    }
+
+    /// No number is as near to 1e12/3 as the check asks. The solution is
+    /// known to lie between two, and the reported level alone fails.
+    #[test]
+    fn a_solution_between_two_numbers_stays_beside_a_0() {
+        for (status, x) in values(
+            "variables x,y; equations a,b; x.l=1e11; y.l=1;
+            a.. x =e= 1e12/3+10*y; b.. sqr(y) =e= 0;
+            model m/all/; option cns=mcp; solve m using cns;",
+        ) {
+            assert_eq!(status, 16, "{x:?}");
+            assert!((x[0] * 3e-12 - 1.).abs() < 1e-12 && x[1].abs() < 1e-3);
+        }
+    }
+
+    /// In large units an accepted point can miss the absolute check by
+    /// rounding alone. Its status does not say that it passes.
+    #[test]
+    fn a_solution_in_large_units_stays_beside_a_0() {
+        for (status, x) in values(
+            "variables q,z,w; equations a,b,c; q.l=1.1e7; z.l=1000; w.l=1;
+            a.. q*q*q =e= 1.3e21; b.. sqr(z)+z*w =e= 0; c.. w*w*w =e= 7;
+            model m/a.q,b.z,c.w/; solve m using mcp;",
+        ) {
+            assert_eq!(status, 1, "{x:?}");
+            assert!((x[0] / 10913928.8306 - 1.).abs() < 1e-9 && x[1].abs() < 1e-6);
+        }
+    }
+
+    /// At the start the first row is no number, so it holds no column at 0.
+    #[test]
+    fn a_linear_row_that_overflows_at_the_start_fixes_nothing() {
+        for (status, x) in values(
+            "variables x,y; equations a,b; x.l=1; y.l=1e200;
+            a.. 1e200*y =e= 0; b.. x =e= 1;
+            model m/all/; option cns=mcp; solve m using cns;",
+        ) {
+            assert_eq!(status, 16, "{x:?}");
+            assert!(x.contains(&0.) && x.contains(&1.), "{x:?}");
         }
     }
 

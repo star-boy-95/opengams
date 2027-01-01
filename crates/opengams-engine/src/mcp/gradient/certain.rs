@@ -16,6 +16,22 @@ fn finite(v: Pair) -> Option<Pair> {
 fn outward([lo, hi]: Pair) -> Option<Pair> {
     finite([lo.next_down(), hi.next_up()])
 }
+/// The library functions are not. Common ones stay below one unit. Slopes
+/// decide how far a row may miss, and keep these bounds: with wider ones a
+/// solution at the very edge of its tolerance loses its verdict.
+fn library([lo, hi]: Pair) -> Option<Pair> {
+    let error = 4. * f64::EPSILON;
+    outward([lo - error * lo.abs(), hi + error * hi.abs()])
+}
+/// Increasing or decreasing in each argument for a positive base.
+fn library_pow(a: Pair, b: Pair) -> Option<Pair> {
+    (a[0] > 0.).then_some(())?;
+    library(corners(a, b, f64::powf)?)
+}
+fn library_log(a: Pair) -> Option<Pair> {
+    (a[0] > 0.).then_some(())?;
+    library([a[0].ln(), a[1].ln()])
+}
 const fn pair(lo: u64, hi: u64) -> Pair {
     [f64::from_bits(lo), f64::from_bits(hi)]
 }
@@ -362,39 +378,22 @@ pub(super) fn value_only(ops: &[Step], x: &[f64]) -> Option<Pair> {
     })
 }
 
-/// Evaluate with strictly outward pure-IEEE-754 binary64 rounding, passing
-/// `([lo, hi], &[(col, slope)])` to `f` using thread-local scratch buffers
-/// (zero per-row heap allocations).
-pub(super) fn with_enclosure<R>(
-    ops: &[Step],
-    x: &[f64],
-    f: impl FnOnce(Pair, &[(usize, f64)]) -> R,
-) -> Option<R> {
-    SCRATCH.with(|cell| {
-        let mut s = cell.borrow_mut();
-        let root_value = eval_into(&mut s, ops, x)?;
-        Some(f(root_value, &s.final_grad))
-    })
-}
-
-/// Evaluate an expression with strictly outward pure-IEEE-754 binary64
-/// rounding (`+`, `-`, `*`, `/`, `sqr`, `sqrt`, `abs`, `min`, `max`, plus
-/// mathematically proved range-reduced Taylor outward bounds for `pow`,
-/// `exp`, and `log`), returning both the sound outward value enclosure
-/// `[lo, hi]` and certain written slopes.
-/// Returns `None` on unsupported ops, `Step::Absent`, domain boundaries,
-/// overflow/subnormals, or uncertain slopes (caller falls back to 448-bit MPFR).
+/// Both enclosures of a row, for the tests.
 #[cfg(test)]
 pub(super) fn algebraic(ops: &[Step], x: &[f64]) -> Option<(Pair, BTreeMap<usize, f64>)> {
-    with_enclosure(ops, x, |v, g| (v, g.iter().copied().collect()))
+    Some((value_only(ops, x)?, slopes(ops, x)?))
 }
 
 /// The slope of every column in the row, or None if one is uncertain.
 pub(super) fn slopes(ops: &[Step], x: &[f64]) -> Option<BTreeMap<usize, f64>> {
-    with_enclosure(ops, x, |_, g| g.iter().copied().collect())
+    SCRATCH.with(|cell| {
+        let mut s = cell.borrow_mut();
+        slopes_into(&mut s, ops, x)?;
+        Some(s.final_grad.iter().copied().collect())
+    })
 }
 
-fn eval_into(s: &mut Scratch, ops: &[Step], x: &[f64]) -> Option<Pair> {
+fn slopes_into(s: &mut Scratch, ops: &[Step], x: &[f64]) -> Option<()> {
     s.nodes.clear();
     s.stack.clear();
     for &step in ops {
@@ -415,13 +414,13 @@ fn eval_into(s: &mut Scratch, ops: &[Step], x: &[f64]) -> Option<Pair> {
             Step::Binary(Op::Sub) => add(of(0), neg(of(1)))?,
             Step::Binary(Op::Mul) => mul(of(0), of(1))?,
             Step::Binary(Op::Div) => div(of(0), of(1))?,
-            Step::Binary(Op::Pow) => pow(of(0), of(1))?,
+            Step::Binary(Op::Pow) => library_pow(of(0), of(1))?,
             Step::Function("sqr") => mul(of(0), of(0))?,
             Step::Function("sqrt") if of(0)[0] > 0. => outward(of(0).map(f64::sqrt))?,
             Step::Function("abs") => abs(of(0)),
             Step::Extremum(minimum) => extremum(minimum, of(0), of(1)),
-            Step::Function("exp") => exp(of(0))?,
-            Step::Function("log") => log(of(0))?,
+            Step::Function("exp") => library(of(0).map(f64::exp))?,
+            Step::Function("log") => library_log(of(0))?,
             _ => return None,
         };
         let column =
@@ -437,7 +436,6 @@ fn eval_into(s: &mut Scratch, ops: &[Step], x: &[f64]) -> Option<Pair> {
     if s.stack.len() != 1 {
         return None;
     }
-    let root_value = s.nodes.last()?.value;
     // Each value has one use, so its slope is complete when it is reached.
     s.slope.clear();
     s.slope.resize(s.nodes.len(), ZERO);
@@ -474,10 +472,10 @@ fn eval_into(s: &mut Scratch, ops: &[Step], x: &[f64]) -> Option<Pair> {
                 Step::Binary(Op::Div) if i == 0 => div(g, of(1))?,
                 Step::Binary(Op::Div) => mul(g, div(div(neg(of(0)), of(1))?, of(1))?)?,
                 Step::Binary(Op::Pow) if i == 0 => {
-                    // d(a^b)/da = b * a^b / a for a > 0 (avoids recomputing pow(a, b-1)).
-                    mul(g, div(mul(of(1), node_value)?, of(0))?)?
+                    let less = add(of(1), [-1., -1.])?;
+                    mul(g, mul(of(1), library_pow(of(0), less)?)?)?
                 }
-                Step::Binary(Op::Pow) => mul(g, mul(node_value, log(of(0))?)?)?,
+                Step::Binary(Op::Pow) => mul(g, mul(node_value, library_log(of(0))?)?)?,
                 Step::Function("sqr") => mul(g, mul(of(0), [2., 2.])?)?,
                 Step::Function("sqrt") => div(g, mul(node_value, [2., 2.])?)?,
                 Step::Function("abs") => {
@@ -524,7 +522,7 @@ fn eval_into(s: &mut Scratch, ops: &[Step], x: &[f64]) -> Option<Pair> {
         }
         s.final_grad.push((j, least));
     }
-    Some(root_value)
+    Some(())
 }
 
 #[cfg(test)]

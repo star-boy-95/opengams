@@ -7,6 +7,7 @@ use crate::algebra::Step;
 use crate::ast::Solve;
 use crate::error::{Result, decided};
 use crate::generate::{Problem, Row, residual::ulp};
+use crate::mcp::gradient::Slopes;
 use crate::results::Solution;
 use std::collections::BTreeMap;
 
@@ -120,6 +121,36 @@ fn check_rows(
             TOL
         }
     };
+    let allowance = |r: &Row, seen: &BTreeMap<usize, f64>, grad: &mut Slopes| {
+        // Only a slope of the written row widens the tolerance, and only up
+        // to the absolute one.
+        let sure = grad.terms.iter().filter(|(j, _)| !grad.unsure.contains(j));
+        let mut most = sure
+            .filter(|(j, _)| free(**j))
+            .fold(0f64, |m, (&j, &g)| m.max(wide(j, g)));
+        for j in grad.unsure.clone() {
+            if most < TOL && wide(j, grad.terms[&j]) > most {
+                grad.settle(r, x, j);
+                if free(j) {
+                    most = most.max(wide(j, grad.terms[&j]));
+                }
+            }
+        }
+        // Preserve the absolute check for genuine constants and flat
+        // points. A spurious nonzero solver slope cannot invoke it.
+        let flat = grad.terms.values().all(|g| *g == 0.);
+        if crate::mcp::certificate::constant(p, &r.expression) {
+            // The slope of a fixed column says nothing about the residual.
+            TOL
+        } else if flat && !seen.is_empty() {
+            0.
+        } else {
+            allowed_of(&grad.terms)
+        }
+    };
+    let holds = |r: &Row, [lo, hi]: [f64; 2], tol: f64| {
+        (r.sense == "l" || lo >= -tol) && (r.sense == "g" || hi <= tol)
+    };
     let mut verdict = Verdict::Solved;
     for r in &p.rows {
         if r.sense == "n" {
@@ -151,88 +182,29 @@ fn check_rows(
             && r.sense == "e"
             && (refinement.as_ref().is_some_and(|s| !s.rough)
                 || smooth_rough.as_ref().is_some_and(|r| !**r));
-        // Sound IEEE-754 outward-interval fast path: since every included op
-        // (`+`, `-`, `*`, `/`, `sqr`, `sqrt`, `abs`, `min`, `max`, plus proved
-        // range-reduced `pow`, `exp`, `log`) is rounded strictly outward and
-        // rejects `Step::Absent`, `[lo_exact, hi_exact] ⊆ [lo, hi]`, and every
-        // slope is bounded toward zero, so passing here mathematically implies
-        // passing 448-bit MPFR. Avoids allocating a gradient `BTreeMap` via
-        // `r.evaluate(x)` when the fast path certifies the row directly.
-        let mut cached_at = None;
-        if let Some(passed) = crate::mcp::gradient::with_enclosure(r, x, |[lo, hi], grad_terms| {
-            let holds_fast =
-                |tol: f64| (r.sense == "l" || lo >= -tol) && (r.sense == "g" || hi <= tol);
-            let defined_ok = if need_rough {
-                let Some(at) = r.evaluate(x) else {
-                    return Some(Err(Verdict::Undefined));
-                };
-                let ok = !newton::rough_upper_bound(x, &at, [lo, hi]);
-                cached_at = Some(at);
-                if !ok {
-                    return None;
-                }
-                true
-            } else if r.affine.is_some() {
-                r.affine
-                    .as_ref()
-                    .and_then(|a| a.value(x))
-                    .is_some_and(f64::is_finite)
-            } else if crate::mcp::gradient::value_enclosure(&r.folded, x).is_some() {
-                // `value_enclosure` already proved every op in `r.folded` strictly inside its smooth domain.
-                true
-            } else {
-                let Some(at) = r.evaluate(x) else {
-                    return Some(Err(Verdict::Undefined));
-                };
-                cached_at = Some(at);
-                true
-            };
-            if !defined_ok {
-                return Some(Err(Verdict::Undefined));
-            }
-            if holds_fast(0.) {
-                return Some(Ok(()));
-            }
-            let flat = grad_terms.iter().all(|&(_, g)| g == 0.);
-            let lim = if crate::mcp::certificate::constant(p, &r.expression) {
-                TOL
-            } else if flat {
-                let at = match &cached_at {
-                    Some(at) => at,
-                    None => match r.evaluate(x) {
-                        Some(at) => cached_at.insert(at),
-                        None => return Some(Err(Verdict::Undefined)),
-                    },
-                };
-                if !at.gradient.is_empty() { 0. } else { TOL }
-            } else {
-                let moves = grad_terms.iter().any(|&(j, g)| free(j) && g != 0.);
-                let widest = grad_terms
-                    .iter()
-                    .filter(|&&(j, _)| !moves || free(j))
-                    .fold(0f64, |m, &(j, g)| m.max(wide(j, g)));
-                let rounding: f64 = grad_terms
-                    .iter()
-                    .filter(|&&(j, _)| moves && !free(j))
-                    .map(|&(j, g)| f64::EPSILON * (g * x[j]).abs())
-                    .sum();
-                if widest > 0. {
-                    TOL.min(widest + rounding)
-                } else {
-                    TOL
-                }
-            };
-            holds_fast(lim).then_some(Ok(()))
-        }) && let Some(outcome) = passed
-        {
-            match outcome {
-                Ok(()) => continue,
-                Err(v) => return Ok(v),
-            }
-        }
-        let Some(at) = cached_at.or_else(|| r.evaluate(x)) else {
+        // A range of the written row shows nothing about the slopes of the
+        // folded one. They can overflow where every value is finite.
+        let Some(at) = r.evaluate(x) else {
             return Ok(Verdict::Undefined);
         };
+        // The binary64 enclosure is rounded outward at every step and so
+        // contains the one of 448 bits. A row that holds on all of it holds
+        // below as well, with the very same allowance. Any other row, and one
+        // with an operation that has no such enclosure, is left to MPFR.
+        let mut slopes = None;
+        if let Some(wide) = crate::mcp::gradient::value_enclosure(&r.expression, x)
+            && !(need_rough && newton::rough_upper_bound(x, &at, wide))
+        {
+            if holds(r, wide, 0.) {
+                continue;
+            }
+            slopes = crate::mcp::gradient::slopes(r, x);
+            if let Some(grad) = &mut slopes
+                && holds(r, wide, allowance(r, &at.gradient, grad))
+            {
+                continue;
+            }
+        }
         // Only the interval of the equation as written judges a root. A
         // large cancelled offset can leave the solver's reported activity
         // far from zero.
@@ -257,40 +229,16 @@ fn check_rows(
                 continue;
             }
         }
-        let holds = |tol: f64| (r.sense == "l" || lo >= -tol) && (r.sense == "g" || hi <= tol);
+        let holds = |tol: f64| holds(r, [lo, hi], tol);
         if holds(0.) {
             continue;
         }
-        let Some(mut grad) = crate::mcp::gradient::slopes(r, x) else {
+        let Some(mut grad) = slopes.or_else(|| crate::mcp::gradient::slopes(r, x)) else {
             return Ok(Verdict::UnverifiedSlope);
         };
         let seen = allowed_of(&at.gradient);
-        // Only a slope of the written row widens the tolerance, and only up
-        // to the absolute one.
-        let sure = grad.terms.iter().filter(|(j, _)| !grad.unsure.contains(j));
-        let mut most = sure
-            .filter(|(j, _)| free(**j))
-            .fold(0f64, |m, (&j, &g)| m.max(wide(j, g)));
-        for j in grad.unsure.clone() {
-            if most < TOL && wide(j, grad.terms[&j]) > most {
-                grad.settle(r, x, j);
-                if free(j) {
-                    most = most.max(wide(j, grad.terms[&j]));
-                }
-            }
-        }
+        let allowed = allowance(r, &at.gradient, &mut grad);
         let last = last_digit(p, r, x, &grad.terms, [lo, hi]);
-        // Preserve the absolute check for genuine constants and flat
-        // points. A spurious nonzero solver slope cannot invoke it.
-        let flat = grad.terms.values().all(|g| *g == 0.);
-        let allowed = if crate::mcp::certificate::constant(p, &r.expression) {
-            // The slope of a fixed column says nothing about the residual.
-            TOL
-        } else if flat && !at.gradient.is_empty() {
-            0.
-        } else {
-            allowed_of(&grad.terms)
-        };
         if !holds(allowed) {
             // The solver converged on a slope that the row as written does
             // not have.
@@ -545,6 +493,51 @@ mod tests {
                 solved["primal"][0].as_f64().unwrap().abs() < 1e-14,
                 "{solved}"
             );
+        }
+    }
+
+    /// The equation has no solution in the bounds, and every value is finite.
+    /// But the slope of the logarithm alone, 1e310, is no binary64 number.
+    #[test]
+    fn an_undefined_slope_gets_no_verdict_beside_finite_values() {
+        if !opengams_native::precise::available() {
+            return;
+        }
+        let out = run(&Job {
+            source: "variable x; equation e;
+                e.. 1e-8*exp(1e8*(x-1))-1e-9*log(1e-155*x*1e-155)=e=0;
+                x.l=1; x.lo=0.01; x.up=1;
+                model m/all/; option cns=mcp; solve m using cns;"
+                .into(),
+            ..Job::default()
+        });
+        let solved = &out["solves"][0];
+        assert_eq!(solved["model_status"], 12, "{solved}");
+        assert_eq!(solved["solve_status"], 5, "{solved}");
+    }
+
+    /// The row misses by its whole tolerance less two parts in 1e16. Wider
+    /// bounds on the slope than those of the library functions deny that.
+    #[test]
+    fn a_solution_at_the_edge_of_its_tolerance_keeps_its_verdict() {
+        if !opengams_native::precise::available() {
+            return;
+        }
+        for (miss, status) in [
+            ("3.67879441171441923e-7", 16),
+            ("3.678794411714424e-7", 7),
+            ("3.6788e-7", 5),
+        ] {
+            let source = format!(
+                "variable x; equations f,e; f..(x-1)*(x-2)=e=0; e..exp(-1)*(x-1)=g={miss};
+                 x.l=1; model m/all/; option cns=mcp; solve m using cns;"
+            );
+            let out = run(&Job {
+                source,
+                ..Job::default()
+            });
+            let solved = &out["solves"][0];
+            assert_eq!(solved["model_status"], status, "{miss} {solved}");
         }
     }
 
