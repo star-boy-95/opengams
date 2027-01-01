@@ -15,7 +15,7 @@ from typing import Any, Callable, Optional, Union
 from opengams.errors import EvaluationError
 from opengams.gdx.model import is_eps, is_na
 from opengams.lang import ast_nodes as ast
-from opengams.lang.preprocessor import scratch_dir
+from opengams.lang.external import scratch_dir
 
 _DEFAULTS = {
     "ap": 0, "bm": 0, "case": 0, "lcase": 0, "lj": 2, "lm": 0, "lw": 12, "nd": 2, "nj": 1, "nr": 1,

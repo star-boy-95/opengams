@@ -2,16 +2,19 @@
 //! on a scaled or folded system is never a certificate.
 use super::gradient::Slopes;
 use crate::algebra::{Step, activity};
+use crate::arithmetic::Op;
 use crate::generate::{Column, Problem, Row, residual::ulp};
 use std::collections::BTreeMap;
 
-const TOL: f64 = 1e-6;
+pub(super) const TOL: f64 = 1e-6;
 
 #[derive(Default, Debug)]
 pub(crate) struct Failures {
     pub count: usize,
     pub total: f64,
     pub worst: f64,
+    /// The row that misses most.
+    row: Option<(usize, f64)>,
     unsettled: bool,
 }
 impl Failures {
@@ -84,6 +87,9 @@ fn tolerance(
         }
     }
     let (change, by) = if inside.0 == 0. { any } else { inside };
+    if change == 0. && own.is_none() && constant(p, &r.expression) {
+        return (TOL, [None; 2]);
+    }
     let allowed = TOL.min(change);
     if own.is_none() || allowed <= change_own {
         return (allowed, [by, None]);
@@ -100,6 +106,47 @@ fn tolerance(
         allowed.min(change_own.max(TOL * terms).max(1e-3 * TOL)),
         [by, largest],
     )
+}
+
+/// Whether a row has the same value for all levels of the columns, as
+/// u*y+0.1 has if u is fixed at 0. No level can remove the rounding of its
+/// constants, so it is judged like a linear row with fixed columns only. A
+/// slope of 0 at one point, as of sqr(y) at y = 0, does not count.
+pub(crate) fn constant(p: &Problem, ops: &[Step]) -> bool {
+    #[derive(Clone, Copy, PartialEq)]
+    enum Part {
+        Zero,
+        Constant,
+        Moves,
+    }
+    use Part::{Constant, Moves, Zero};
+    let number = |v: f64| if v == 0. { Zero } else { Constant };
+    let mut stack: Vec<Part> = Vec::new();
+    for &step in ops {
+        let part = match step {
+            Step::Number(v) => number(v),
+            Step::Column(j) => match p.cols.get(j) {
+                Some(v) if v.lo == v.up => number(v.lo),
+                _ => Moves,
+            },
+            Step::Absent(_) => Moves,
+            _ => {
+                let Some(first) = stack.len().checked_sub(step.arity()) else {
+                    return false;
+                };
+                let args = stack.split_off(first);
+                if step == Step::Binary(Op::Mul) && args.contains(&Zero) {
+                    Zero
+                } else if args.contains(&Moves) {
+                    Moves
+                } else {
+                    Constant
+                }
+            }
+        };
+        stack.push(part);
+    }
+    matches!(stack[..], [Zero | Constant])
 }
 
 fn allowance(dist: f64, near: f64, tol: f64) -> f64 {
@@ -138,7 +185,7 @@ fn check(p: &Problem, x: &[f64], slack: Slack, first: bool) -> Option<Failures> 
         }
     }
     let mut held = None;
-    for r in &p.rows {
+    for (i, r) in p.rows.iter().enumerate() {
         if r.pair.is_some_and(|j| p.cols[j].lo == p.cols[j].up) {
             continue;
         }
@@ -202,6 +249,9 @@ fn check(p: &Problem, x: &[f64], slack: Slack, first: bool) -> Option<Failures> 
             } else {
                 lo.max(-hi)
             };
+            if gap > failures.row.map_or(0., |(_, worst)| worst) {
+                failures.row = Some((i, gap));
+            }
             failures.record(gap);
             if first {
                 return Some(failures);
@@ -222,6 +272,33 @@ fn check(p: &Problem, x: &[f64], slack: Slack, first: bool) -> Option<Failures> 
 
 pub(crate) fn failures(p: &Problem, x: &[f64]) -> Option<Failures> {
     check(p, x, Slack::None, false)
+}
+/// The row that a point misses most, and by how much, if that is more than
+/// the feasibility tolerance and what floats leave open.
+pub(crate) fn worst(p: &Problem, x: &[f64]) -> Option<(usize, f64)> {
+    let row = match check(p, x, Slack::Unseen, false) {
+        Some(failures) => failures.row,
+        // Some row as written has no value: judge what the solver saw.
+        None => p
+            .rows
+            .iter()
+            .enumerate()
+            .filter_map(|(i, r)| Some((i, gap(p, r, x)?)))
+            .reduce(|a, b| if b.1 > a.1 { b } else { a }),
+    };
+    row.filter(|&(_, off)| off > TOL)
+}
+/// How far floats see a row from being complementary, infinite if undefined.
+fn gap(p: &Problem, r: &Row, x: &[f64]) -> Option<f64> {
+    let own = r.pair.map(|j| (&p.cols[j], x[j]));
+    if own.is_some_and(|(v, _)| v.lo == v.up) {
+        return None;
+    }
+    let Some(value) = r.residual(x).ok().filter(|v| v.is_finite()) else {
+        return Some(f64::INFINITY);
+    };
+    let room = own.map(|(v, a)| if value > 0. { a - v.lo } else { v.up - a });
+    Some(value.abs().min(room.unwrap_or(f64::INFINITY)))
 }
 pub fn solved(p: &Problem, x: &[f64]) -> bool {
     check(p, x, Slack::None, true).is_some_and(|f| f.clean())
@@ -301,6 +378,35 @@ mod tests {
         assert!(solved(&p, &[0.]));
         p.rows[0].expression = vec![Variable(0), Number(-0.5), Binary(Op::Pow)];
         assert!(!solved(&p, &[1e-14]));
+    }
+
+    #[test]
+    fn only_a_row_that_no_level_changes_is_judged_as_a_constant() {
+        if !opengams_native::precise::available() {
+            return;
+        }
+        for (row, status) in [
+            ("u*y+0.1+0.2=e=0.3+0*x", 16),
+            ("exp(u)*0.1+y*u*sqr(x)+0.2=e=0.3", 16),
+            // The tolerance is that of a linear row without variables.
+            ("u*y+0.1+0.2=e=0.3-9e-7", 16),
+            ("u*y+0.1+0.2=e=0.3-1e-5", 5),
+            // At the start of y all slopes are 0, also that of u.
+            ("u*(y-0.4)+0.1+0.2=e=0.3-9e-7", 16),
+            // Here y could change the row, so a slope of 0 excuses nothing.
+            ("1e-8*sqr(y)=e=-1e-9", 0),
+            ("(u+1e-9)*sqr(y)=e=-1e-10", 0),
+        ] {
+            let out = crate::run(&crate::Job {
+                source: format!(
+                    "variables x,y,u; equations e,f; x.l=1.3; y.l=0.4; u.fx=0; e..{row};
+                     f..sqr(y-1)*0+x=e=2; model m/e,f/; option cns=mcp; solve m using cns;"
+                ),
+                ..Default::default()
+            });
+            let found = out["solves"][0]["model_status"].as_u64().unwrap();
+            assert!(found == status || status == 0 && found != 16, "{row} {out}");
+        }
     }
 
     #[test]

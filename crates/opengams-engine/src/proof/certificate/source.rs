@@ -5,12 +5,13 @@
 use super::{Certificate, Cut, Exact, Q, Range, decimal, enclosed, rational, small};
 use crate::algebra::{Affine, Step};
 use crate::arithmetic::Op;
+use crate::clock::Instant;
 use crate::generate::{Column, Problem};
 use crate::proof::quadratic::{Coefficient, affine_terms};
 use crate::results::Solution;
 use num_traits::{Signed, ToPrimitive, Zero};
 use std::collections::BTreeSet;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 const BUDGET: usize = 2_000_000;
 
@@ -154,7 +155,7 @@ pub(crate) fn target(p: &Problem, maximize: bool, claim: &Solution) -> Option<Q>
 
 /// The rows with operations outside ordinary affine arithmetic, such as a
 /// logarithm or a square root of the data.
-fn irrational_rows(p: &Problem) -> Vec<usize> {
+pub(super) fn irrational_rows(p: &Problem) -> Vec<usize> {
     let rational = |s: &Step| {
         matches!(
             s,
@@ -209,6 +210,51 @@ pub(crate) fn written_rows(p: &Problem) -> Option<Vec<enclosed::Row>> {
     Some(rows)
 }
 
+/// An exact solution next to the point of the equalities with rational
+/// coefficients, and of the inequalities in `tight`, which then hold as
+/// equations. It changes only the given columns. With `slope` the constants
+/// count as zero. The first result tells which rows it satisfies. Nothing
+/// is found after `until`.
+pub(crate) fn project(
+    p: &Problem,
+    mut point: Vec<Q>,
+    movable: &[bool],
+    slope: bool,
+    skip: usize,
+    tight: &[bool],
+    until: Option<Instant>,
+) -> Option<(Vec<bool>, Vec<Q>)> {
+    let mut rows = Vec::new();
+    let mut met = vec![false; p.rows.len()];
+    for (i, row) in p.rows.iter().enumerate() {
+        if (row.sense == "e" || tight[i])
+            && i != skip
+            && let Some(mut form) = Exact::with_numbers(&row.expression, decimal)
+        {
+            if slope {
+                form.offset = Q::zero();
+            }
+            met[i] = true;
+            rows.push(form);
+        }
+    }
+    let value = |form: &Exact, point: &[Q]| form.value(|j| point.get(j).cloned());
+    let equations = rows
+        .iter()
+        .map(|form| {
+            let mut line = form.coefficients.clone();
+            line.retain(|&j, _| movable.get(j) == Some(&true));
+            Some((line, -value(form, &point)?))
+        })
+        .collect::<Option<_>>()?;
+    for (j, step) in super::eliminate(equations, false, until)? {
+        *point.get_mut(j)? += step;
+    }
+    rows.iter()
+        .all(|form| value(form, &point).is_some_and(|v| v.is_zero()))
+        .then_some((met, point))
+}
+
 /// A model with rational coefficients that contains every point of the
 /// written one. Each irrational row becomes a slightly weaker inequality,
 /// an equality becomes two. None if there is no such row, or if a column
@@ -239,10 +285,7 @@ pub(crate) fn relaxation(p: &Problem) -> Option<Problem> {
         let mut terms = affine_terms(p, &row.expression, &mut budget)?;
         for c in terms.iter_mut().filter(|c| c.column.is_some()) {
             // The new rows are read as decimals, like any other model.
-            if c.lo == c.hi {
-                c.lo = decimal(c.lo.to_f64()?)?;
-                c.hi = c.lo.clone();
-            } else {
+            if c.lo != c.hi || decimal(c.lo.to_f64()?)? != c.lo {
                 c.lo = decimal(c.lo.to_f64()?.next_down())?;
                 c.hi = decimal(c.hi.to_f64()?.next_up())?;
             }
@@ -381,7 +424,7 @@ pub(crate) fn confirms(p: &Problem, maximize: bool, out: &Solution) -> Option<()
             .map(|&x| rational(x))
             .collect::<Option<Vec<_>>>()
             && cert
-                .lower_bound(&point, &prices)
+                .lower_bound(&point, &prices, None)
                 .is_some_and(|lower| lower >= *target)
         {
             return Some(());

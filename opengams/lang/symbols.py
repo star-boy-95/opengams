@@ -41,14 +41,44 @@ _PREFIXES = {
     "binary": "var", "integer": "var", "sos1": "var", "sos2": "var", "semicont": "var", "semiint": "var",
 }
 RESERVED_VALUES = frozenset(("eps", "inf", "na", "no", "undf", "yes"))
-# Words that end a table without ";" at the start of a line, unless a value follows, so that they are row labels
-TABLE_ENDS = frozenset((*_KINDS, *_PREFIXES, "display"))
-_TABLE_END = re.compile(r"[ \t]*([a-z]\w*)(?:[ \t]+([a-z_]\w*)|\s*\Z)", re.IGNORECASE)
+# Keywords that begin a statement and so end a table without ";". A label with the same name must be quoted
+TABLE_ENDS = frozenset((*_KINDS, *_PREFIXES, *"""
+    abort break continue display embeddedcode execute execute_load execute_loaddc execute_loadhandle execute_loadpoint
+    execute_unload execute_unloaddi execute_unloadidx executetool for function functions if loop option options put
+    put_utilities put_utility putclear putclose putfmcl puthd putheader putpage puttitle puttl repeat solve while""".split()))
+# The same with a suffix; after another word the dot belongs to a label
+SUFFIXED = ("abort.noerror", "execute.checkerrorlevel", "execute.async", "executetool.checkerrorlevel", "executetool.async")
+_TABLE_END = re.compile(r"[ \t]*([a-z]\w*)[ \t]*(.*)", re.IGNORECASE)
 _IDENT = re.compile(r"[A-Za-z_]\w*\Z")
 _SET_REFERENCE = re.compile(r"""'[^']*'|"[^"]*"|(?<![\w+-])(?:set\s*\.\s*|\#)([A-Za-z_]\w*)(?![\w+-])""", re.IGNORECASE)
 _NOTHING = "\0"  # stands for the elements of an empty set
 
 Records = dict[Key, Any]
+
+
+def begins_cell(text: str, acronyms: Iterable[str]) -> bool:
+    """Whether the text after the first word of a table row continues its label or is a value."""
+    word = re.match(r"\w+", text)
+    if word and not word[0][0].isdigit():
+        return word[0].lower() in RESERVED_VALUES or word[0].lower() in acronyms
+    return bool(word) or text[0] in ".+-*:="
+
+
+def no_table(text: str, acronyms: Iterable[str]) -> bool:
+    """Whether the lines after the heading of a table are a statement, and the table has no rows.
+
+    Keywords are also seen as column labels, as in "free  used", and then there are values in the lines below.
+    """
+    end = re.match(r"""(?:'[^'\n]*'|"[^"\n]*"|[^;])*""", text)
+    lines = [line for line in (end[0] if end else "").split("\n") if line.strip()]
+    match = _TABLE_END.match(lines[0]) if lines else None
+    if not match or match[1].lower() not in TABLE_ENDS:
+        return False
+    after = (match[2] or (lines[1] if len(lines) > 1 else "")).strip()
+    if after[:1] in ("(", "[", "{"):
+        return match[1].lower() in ("loop", "if", "while", "for", "repeat", "abort", "display", "alias", "put")
+    below = re.sub(r"""'[^'\n]*'|"[^"\n]*\"""", "", "\n".join(lines[1:]))
+    return after[:1] == "$" or not any(begins_cell(word, acronyms) for word in re.findall(r"\w+", below))
 
 
 def removed_records(domain, keys, removed, resolve, dimension) -> set[Key]:
@@ -430,17 +460,16 @@ class SymbolScanner:
         """End a table before ``line`` or the one above, if a statement starts there; as in the parser."""
         if (above := self._table_word) and line.strip():
             self._table_word = None
-            if re.match(r"\s*[A-Za-z_]\w*[ \t]*[(\[{]", line):
-                del self._raw[above[0]:]
-                self._in_table(";", ";")
-                self._begin(above[1])
-                return
+            del self._raw[above[0]:]
+            self._in_table(";", ";")
+            self._in_start(above[1], above[1])
+            return
         match = _TABLE_END.match(line)
         if not match or match[1].lower() not in TABLE_ENDS or self.modes.at("delim", self.line + 1) or not "".join(self._raw).strip():
             return
-        if match[2] is None:
+        if not match[2].strip():
             self._table_word = len(self._raw), match[1].lower()
-        elif match[2].lower() not in {*RESERVED_VALUES, *self.acronyms}:
+        elif f"{match[1]}{match[2]}".lower().startswith(SUFFIXED) or not begins_cell(match[2], self.acronyms):
             self._in_table(";", ";")
 
     def _start_data(self, line: int) -> None:
@@ -452,7 +481,7 @@ class SymbolScanner:
         self._table = keyword == "table"
         self._first_name = True
         self._state = "alias" if self._kind == "alias" else "prefix" if keyword in _PREFIXES else "name"
-        self._alias_names = []
+        self._alias_names, self._depth = [], 0
 
     def _scan(self, token: str) -> None:
         getattr(self, f"_in_{self._state}")(token, token.lower())
@@ -571,12 +600,22 @@ class SymbolScanner:
         if token != ";":
             self._raw.append(token)
             return
-        if self._name:
-            self._add_data(self._name, "".join(self._raw))
+        raw = "".join(self._raw)
         self._state = "start"
+        if not self.modes.at("delim", self._first_line) and no_table(raw, self.acronyms):
+            for match in _TOKEN.finditer(raw + ";"):
+                self._scan(match.group())
+        elif self._name:
+            self._add_data(self._name, raw)
 
     def _in_alias(self, token: str, low: str) -> None:
+        if token in ("(", "[", "{", ")", "]", "}"):
+            self._depth = 1 if token in "([{" else 0
         if _IDENT.match(token):
+            if not self._depth:  # the next statement: the ";" may be missing
+                self._state = "start"
+                self._in_start(token, low)
+                return
             self._alias_names.append(low)
             self.spelled.setdefault(low, token)
         elif token in ";\n)]}" and self._alias_names:

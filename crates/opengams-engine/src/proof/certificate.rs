@@ -5,17 +5,21 @@
 mod cost;
 mod dual;
 mod enclosed;
+mod near;
 mod projection;
 mod source;
+mod tight;
 mod vertex;
 pub(crate) use enclosed::{Program, Row as WrittenRow};
 pub(crate) use source::{
-    cancel_copies, confirms as confirms_source, irrational, limits, relaxation, target,
+    cancel_copies, confirms as confirms_source, irrational, limits, project, relaxation, target,
     written_rows,
 };
+pub(crate) use tight::agree;
 
 use super::decimal;
 use super::{Exact, Q, rational, small, violates};
+use crate::clock::Instant;
 use crate::generate::Problem;
 use crate::results::Solution;
 use num_traits::{One, Signed, ToPrimitive, Zero};
@@ -24,14 +28,19 @@ use std::collections::{BTreeMap, BTreeSet, BinaryHeap};
 
 type Line = BTreeMap<usize, Q>;
 
+fn late(until: Option<Instant>) -> bool {
+    until.is_some_and(|t| Instant::now() >= t)
+}
+
 /// Find one exact solution using sparse elimination. Missing unknowns are
 /// zero. A fill or precision budget stops proof attempts on pathological
 /// matrices. No partial result may be used as a certificate.
 pub(crate) fn solve(equations: Vec<(Line, Q)>) -> Option<Line> {
-    eliminate(equations, false)
+    eliminate(equations, false, None)
 }
 
-fn eliminate(mut equations: Vec<(Line, Q)>, first: bool) -> Option<Line> {
+/// Nothing found after `until`. A single elimination can take long.
+fn eliminate(mut equations: Vec<(Line, Q)>, first: bool, until: Option<Instant>) -> Option<Line> {
     let mut users = BTreeMap::<usize, BTreeSet<usize>>::new();
     let mut queue = BinaryHeap::new();
     let mut work = 0usize;
@@ -46,6 +55,9 @@ fn eliminate(mut equations: Vec<(Line, Q)>, first: bool) -> Option<Line> {
     while let Some(Reverse((count, i))) = queue.pop() {
         if used[i] || count != equations[i].0.len() {
             continue;
+        }
+        if late(until) {
+            return None;
         }
         used[i] = true;
         let (mut row, mut rhs) = std::mem::take(&mut equations[i]);
@@ -279,6 +291,19 @@ pub(crate) fn small_problem(p: &Problem) -> bool {
     p.cols.len() <= 250 && (p.rows.len() <= 250 || p.cols.len() <= 50 && p.rows.len() <= 1000)
 }
 
+/// The greatest common divisor of two fractions.
+fn divisor(a: &Q, b: &Q) -> Option<Q> {
+    let (mut a, mut b) = (a.abs(), b.abs());
+    while !b.is_zero() {
+        let rest = &a - (&a / &b).floor() * &b;
+        a = std::mem::replace(&mut b, rest);
+        if !small(&a) {
+            return None;
+        }
+    }
+    Some(a)
+}
+
 enum IntegerVerdict {
     Optimal,
     Open(Option<Q>),
@@ -376,6 +401,49 @@ impl Certificate {
     /// The least signed objective that a proven optimum still allows.
     pub(crate) fn allowed(&self, objective: f64) -> Option<Q> {
         Some(&self.sign * rational(objective)? - &self.tolerance)
+    }
+
+    /// The exact lower bound on the signed objective from a solver's prices.
+    pub(crate) fn bound(&self, out: &Solution) -> Option<Q> {
+        self.bound_until(out, None)
+    }
+
+    /// The same, or a weaker bound or none after the time.
+    pub(crate) fn bound_until(&self, out: &Solution, until: Option<Instant>) -> Option<Q> {
+        let point: Vec<Q> = out
+            .primal
+            .iter()
+            .map(|&v| rational(v))
+            .collect::<Option<_>>()?;
+        self.lower_bound(&point, &out.duals, until)
+    }
+
+    /// The largest signed objective below a value that the model can have,
+    /// if the objective is a sum over integer columns with rational steps.
+    pub(crate) fn next_below(&self, value: &Q) -> Option<Q> {
+        let mut rows = self
+            .rows
+            .iter()
+            .filter(|r| r.sense == "e" && r.form.coefficients.contains_key(&0));
+        let form = &rows.next()?.form;
+        let factor = -&self.sign / form.coefficients.get(&0)?;
+        let mut base = &factor * &form.offset;
+        let mut step = Q::zero();
+        for (&j, a) in form.coefficients.iter().filter(|(j, _)| **j != 0) {
+            let range = self.bounds.get(j)?;
+            let a = &factor * a;
+            if range.fixed() {
+                base += a * range.lower.as_ref()?;
+            } else if range.integer {
+                step = divisor(&step, &a)?;
+            } else {
+                return None;
+            }
+        }
+        if step.is_zero() {
+            return None;
+        }
+        Some(base.clone() + ((value - &base) / &step).ceil() * &step - &step)
     }
 
     fn tighten(&self, bounds: &mut [Range], passes: usize) -> Option<()> {
@@ -633,7 +701,7 @@ impl Certificate {
             .map(|&v| rational(v))
             .collect::<Option<_>>()?;
         if !self.strict
-            && let Some(bound) = self.lower_bound(&point, &out.duals)
+            && let Some(bound) = self.lower_bound(&point, &out.duals, None)
             && self.closes(&(&self.sign * point.first()?), &bound)
         {
             return Some(bound);
@@ -642,7 +710,7 @@ impl Certificate {
         // Another point has another value. The gap that the first one may
         // have can be far too wide for it.
         let moved = Self::new(p, self.sign.is_negative(), x.first()?.to_f64()?)?;
-        let bound = moved.lower_bound(&x, &out.duals)?;
+        let bound = moved.lower_bound(&x, &out.duals, None)?;
         if !moved.closes(&(&self.sign * x.first()?), &bound) {
             return None;
         }
@@ -672,12 +740,14 @@ impl Certificate {
     }
 
     /// Confirm the claim or lower it to an open bound. False leaves it as
-    /// it is, but its value is not what its integers cost.
+    /// it is, but its value is not what its integers cost. `prove` tells
+    /// whether no point is below a value, or None if it cannot find out.
     pub fn mip(
         mut self,
         p: &Problem,
         out: &mut Solution,
         mut relaxation: impl FnMut(Option<&[Q]>) -> Option<Q>,
+        prove: impl FnOnce(&Self, &Q) -> Option<bool>,
         search: impl FnOnce(bool, f64) -> Option<Solution>,
     ) -> Option<bool> {
         // With a strict gap, even a contradictory objective cutoff is
@@ -731,9 +801,19 @@ impl Certificate {
                 return Some(false);
             }
         }
+        // The limits hold for every point at least as good. If each of them
+        // is better by more than the gap, no exact point has this cost: an
+        // integer that is off by 1e-10 can move it far with a large price.
+        let attainable = self.strict
+            || impossible
+            || bounds
+                .first()?
+                .end(self.sign.is_positive())
+                .is_none_or(|worst| &value - &self.sign * worst <= self.tolerance);
         let settled = !recovered
             && (impossible
                 || !self.strict
+                    && attainable
                     && bounds.iter().all(|r| {
                         r.lower.as_ref().is_some_and(|v| v >= &-&near)
                             && r.upper.as_ref().is_some_and(|v| v <= &near)
@@ -742,7 +822,12 @@ impl Certificate {
             IntegerVerdict::Optimal
         } else {
             if point.is_none() {
-                point = self.snap(&out.primal, &[]);
+                if !attainable {
+                    point = self.integer_vertex(&out.primal);
+                }
+                if point.is_none() {
+                    point = self.snap(&out.primal, &[]);
+                }
                 if let Some(x) = &point {
                     self.update_gap(p, out, x)?;
                 }
@@ -758,7 +843,7 @@ impl Certificate {
                     .collect::<Option<Vec<_>>>()?;
                 &raw
             };
-            self.integer_verdict(p, x, &bounds, recovered, relaxation, search)?
+            self.integer_verdict(p, (x, &bounds), recovered, relaxation, prove, search)?
         };
         // Keep a rejected solver's actual point available for diagnostics.
         // Never publish changes made while testing a disproved claim.
@@ -794,10 +879,11 @@ impl Certificate {
     fn integer_verdict(
         &self,
         p: &Problem,
-        x: &[Q],
-        bounds: &[Range],
+        // A point, and the limits of every point that is as good.
+        (x, bounds): (&[Q], &[Range]),
         recovered: bool,
         mut relaxation: impl FnMut(Option<&[Q]>) -> Option<Q>,
+        prove: impl FnOnce(&Self, &Q) -> Option<bool>,
         search: impl FnOnce(bool, f64) -> Option<Solution>,
     ) -> Option<IntegerVerdict> {
         let value = &self.sign * x.first()?;
@@ -812,7 +898,23 @@ impl Certificate {
         if bound.as_ref().is_some_and(|b| b >= &target) {
             return Some(IntegerVerdict::Optimal);
         }
-        let start = std::time::Instant::now();
+        let exact = self.strict || recovered;
+        // Without a strict gap the word of the solver can be enough, but not
+        // if the search runs into a better point or into prices that prove
+        // nothing: then the solver may have lost the same digits, and so may
+        // the second one below.
+        let mut doubtful = false;
+        if (exact || self.small_problem) && !p.options.contains_key("nodlim") {
+            match prove(self, &target) {
+                Some(true) => return Some(IntegerVerdict::Optimal),
+                // The searches below stop after a time, so their success
+                // would depend on the computer.
+                Some(false) if exact => return Some(IntegerVerdict::Open(bound)),
+                Some(false) => (),
+                None => doubtful = true,
+            }
+        }
+        let start = crate::clock::Instant::now();
         let budget = p.options.get("reslim").copied().unwrap_or(60.).min(1.);
         if self.small_problem
             && self.strict
@@ -840,13 +942,14 @@ impl Certificate {
                     return None;
                 }
                 if other.model_status == 1
+                    && (exact || !doubtful)
                     && (found == value || !recovered && found <= value + &self.tolerance)
                 {
                     return Some(IntegerVerdict::Optimal);
                 }
             }
         }
-        if self.strict || recovered {
+        if exact || doubtful {
             return Some(IntegerVerdict::Open(bound));
         }
         if bound.is_none()
@@ -944,7 +1047,7 @@ mod tests {
                     ..Solution::default()
                 };
                 let cert = Certificate::new(&p, true, z).unwrap();
-                let verdict = cert.mip(&p, &mut out, |_| Some(q(-1)), |_, _| None);
+                let verdict = cert.mip(&p, &mut out, |_| Some(q(-1)), |_, _| None, |_, _| None);
                 assert_eq!(verdict == Some(true) && out.model_status == 1, y == 1.);
                 if y == 1. {
                     assert_eq!(out.objective, Some(1.));
@@ -983,7 +1086,7 @@ mod tests {
         };
         for (price, valid) in [(1e12, false), (1., true)] {
             let cert = cert(price);
-            let bound = cert.lower_bound(&[q(0), q(0)], &[1., price]).unwrap();
+            let bound = cert.lower_bound(&[q(0), q(0)], &[1., price], None).unwrap();
             assert_eq!(cert.closes(&q(0), &bound), valid, "{bound}");
         }
     }
@@ -1147,6 +1250,68 @@ mod tests {
         assert_eq!(out.objective, Some(nearest));
         assert_eq!(out.primal, [nearest]);
         assert_eq!(out.bound, Some(lower));
+    }
+
+    #[test]
+    fn a_rounded_integer_cannot_settle_a_cost_that_no_point_has() {
+        // z = 8e14 x - 1.6e15 for an integer x up to 2, in both directions.
+        for (maximize, x, exact) in [(true, 1.9999999998, 2.), (false, 1e-9, 0.)] {
+            let factor = 800_000_000_000_000;
+            let offset = if maximize { 2 * factor } else { 0 };
+            let sign = if maximize { -Q::one() } else { Q::one() };
+            let z = factor as f64 * x - offset as f64;
+            let cert = || Certificate {
+                rows: vec![Cut {
+                    sense: "e",
+                    form: Exact {
+                        offset: q(offset),
+                        coefficients: Line::from([(0, q(1)), (1, q(-factor))]),
+                    },
+                }],
+                bounds: vec![
+                    Range::default(),
+                    Range {
+                        lower: Some(q(0)),
+                        upper: Some(q(2)),
+                        integer: true,
+                    },
+                ],
+                sign: sign.clone(),
+                strict: false,
+                tolerance: rational(1e-6 * z.abs()).unwrap(),
+                excess: q(1),
+                small_problem: false,
+            };
+            let claim = |z: f64, x: f64| Solution {
+                objective: Some(z),
+                primal: vec![z, x],
+                model_status: 1,
+                ..Solution::default()
+            };
+            let run = |out: &mut Solution, bound: Option<Q>| {
+                let asked = std::cell::Cell::new(false);
+                let verdict = cert().mip(
+                    &Problem::default(),
+                    out,
+                    |_| {
+                        asked.set(true);
+                        bound.clone()
+                    },
+                    |_, _| None,
+                    |_, _| None,
+                );
+                (verdict, asked.get())
+            };
+            // Without a proof the claim falls; it is not taken on trust.
+            assert_eq!(run(&mut claim(z, x), None), (None, true));
+            // With one, the exact point replaces it.
+            let mut out = claim(z, x);
+            assert_eq!(run(&mut out, Some(q(0))), (Some(true), true));
+            assert_eq!(out.objective, Some(0.));
+            assert_eq!(out.primal, [0., exact]);
+            // The exact point itself still needs no further work.
+            assert_eq!(run(&mut claim(0., exact), None), (Some(true), false));
+        }
     }
 
     #[test]

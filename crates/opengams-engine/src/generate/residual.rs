@@ -29,14 +29,28 @@ impl Row {
         x: &[f64],
         visit: impl FnMut(usize),
     ) -> Option<Evaluation<'_>> {
+        let mut at = self.with_all_slopes(x, visit)?;
+        // The interpreted nonlinear gradient drops flat slopes. The
+        // compiled derivative schedule used by IPOPT retains them.
+        if let Cow::Owned(g) = &mut at.gradient {
+            g.retain(|_, g| g.abs() > 1e-18);
+        }
+        Some(at)
+    }
+
+    /// The same with every slope. A row of tiny terms, like the square of a
+    /// quantity of 1e-20, has no others, and a question about the size of its
+    /// terms needs them.
+    pub(crate) fn with_all_slopes(
+        &self,
+        x: &[f64],
+        visit: impl FnMut(usize),
+    ) -> Option<Evaluation<'_>> {
         let (value, gradient) = if let Some(a) = &self.affine {
             (a.value(x)?, Cow::Borrowed(&a.terms))
         } else {
-            let (v, mut g) =
+            let (v, g) =
                 crate::algebra::activity::gradient_with(&self.folded, x, self.line, visit).ok()?;
-            // The interpreted nonlinear gradient drops flat slopes. The
-            // compiled derivative schedule used by IPOPT retains them.
-            g.retain(|_, g| g.abs() > 1e-18);
             (v, Cow::Owned(g))
         };
         value.is_finite().then_some(Evaluation { value, gradient })
@@ -52,7 +66,11 @@ impl Row {
     /// misses. A residual above the tolerance is a violation in any case.
     #[cfg(feature = "native")]
     pub(crate) fn hidden(&self, x: &[f64], [lo, hi]: [f64; 2]) -> f64 {
-        let seen = self.residual(x).unwrap_or(f64::NAN);
+        Self::hidden_at(self.residual(x).unwrap_or(f64::NAN), [lo, hi])
+    }
+
+    #[cfg(feature = "native")]
+    pub(crate) fn hidden_at(seen: f64, [lo, hi]: [f64; 2]) -> f64 {
         let missed = (lo - seen).max(seen - hi);
         if missed > 0. && missed.is_finite() && lo.max(-hi) <= 1e-6 {
             missed.next_up()

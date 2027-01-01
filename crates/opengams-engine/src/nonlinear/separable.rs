@@ -8,8 +8,9 @@ mod dual;
 mod twice;
 
 use super::{Candidate, Claim, Problem, Solution, Solve, System, TOL, quadratic, solution};
+use crate::clock::Instant;
 use dual::{Model, ROWS, Rows};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 use twice::Twice;
 
 /// A share of the objective, as in the tolerance given to IPOPT.
@@ -349,8 +350,8 @@ impl Table {
     ) -> bool {
         let mut tolerances = at.tolerances.clone();
         tolerances[self.home] = tolerances[self.home].max(allowed);
-        quadratic::unchanged(p, &mut system.graph, &c.primal, Claim::Minimum(&tolerances))
-            == Some(true)
+        let (claim, left) = (Claim::Minimum(&tolerances), system.remaining());
+        quadratic::unchanged_within(p, &mut system.graph, &c.primal, claim, left) == Some(true)
     }
 
     /// The optimum, for a search that ended without one.
@@ -666,21 +667,60 @@ fn feasible(p: &Problem, s: &Solve, system: &System, seconds: f64) -> bool {
         .is_ok_and(|found| found.model_status == 1 && hold(&linear, &found.primal))
 }
 
-/// The last word on a claim of another solver, or on infeasibility: the
-/// result, a proven better one, or the result without its claim.
+/// Whether the linear rows contradict each other within the bounds. Then
+/// it does not matter what the others and the objective say.
+pub(super) fn contradictory(p: &Problem, s: &Solve, seconds: f64) -> bool {
+    let mut linear = p.clone();
+    linear.rows.retain(|r| r.sense != "n" && r.affine.is_some());
+    if linear.rows.is_empty() || seconds <= 0. {
+        return false;
+    }
+    let mut affine = linear.rows.iter().filter_map(|r| r.affine.as_ref());
+    if !s.objective.is_empty() && !affine.any(|a| a.terms.contains_key(&0)) {
+        // Only the other rows limit the objective, so any value will do.
+        (linear.cols[0].lo, linear.cols[0].up) = (0., 0.);
+    }
+    for v in &mut linear.cols {
+        v.integer = false;
+    }
+    linear.options.insert("reslim".into(), seconds);
+    let stmt = Solve {
+        kind: "lp".into(),
+        ..s.clone()
+    };
+    crate::linear::solve(&linear, &stmt, "highs").is_ok_and(|found| found.model_status == 4)
+}
+
+/// Call a model infeasible whose search ended open at a point off the
+/// linear rows, if these have no solution.
+pub(super) fn refute(p: &Problem, s: &Solve, found: &mut Solution, seconds: f64) {
+    if matches!((found.model_status, found.solve_status), (7, 1 | 4))
+        && found.primal.len() == p.cols.len()
+        && !hold(p, &found.primal)
+        && contradictory(p, s, seconds.min(5.))
+    {
+        (found.model_status, found.solve_status) = (5, 1);
+    }
+}
+
+/// The last word on a claim of another solver, or on a search without a
+/// feasible point: the result, a proven better one, or the result without
+/// its claim.
 pub(super) fn settle(p: &Problem, s: &Solve, mut first: Solution, seconds: f64) -> Solution {
-    if s.kind == "cns" || !matches!(first.model_status, 1 | 2 | 5) {
+    let missed = first.model_status == 5
+        || first.model_status == 7 && first.primal.len() == p.cols.len() && !hold(p, &first.primal);
+    if s.kind == "cns" || !missed && !matches!(first.model_status, 1 | 2) {
         return first;
     }
     // A claim of IPOPT has been through all of this.
-    if first.solver == "ipopt" && first.model_status != 5 {
+    if first.solver == "ipopt" && !missed {
         return first;
     }
     let Ok(mut system) = System::new(p, s) else {
         return first;
     };
     system.limit.seconds = seconds;
-    if first.model_status == 5 {
+    if missed {
         // IPOPT has made this search before it said so.
         if first.solver != "ipopt"
             && let Some(table) = Table::new(p, &system)
@@ -691,7 +731,7 @@ pub(super) fn settle(p: &Problem, s: &Solve, mut first: Solution, seconds: f64) 
             better.solver = first.solver;
             return better;
         }
-        if feasible(p, s, &system, seconds) {
+        if first.model_status == 5 && feasible(p, s, &system, seconds) {
             (first.model_status, first.solve_status) = (6, 4);
         }
         return first;
@@ -809,6 +849,27 @@ mod tests {
         let more = "equations u,v; u.. sum((i,j)$t(i,j),x(i,j))=g=5e8;
             v.. sum((i,j)$t(i,j),x(i,j))=l=4e8;";
         assert_eq!(balanced(3, SHORT, square, more).unwrap().0, 5);
+    }
+
+    #[test]
+    fn rows_that_contradict_each_other_settle_any_objective() {
+        // s1 pays at least 12 to the others. Of these s0 returns at most 9
+        // and s2 at most 1. With 3 instead of 1 there is a balance.
+        let cells = "s0.s1 2, s1.s0 6, s1.s2 4, s2.s1 3, s2.s0 1";
+        for term in ["sqr(x(i,j)/t(i,j)-1)", "x(i,j)*log(x(i,j)/t(i,j))"] {
+            for (most, expected) in [(1, 5), (3, 2)] {
+                let more = format!(
+                    "x.lo(i,j)=1e-9*t(i,j); x.up('s0','s1')=9;
+                    x.lo('s1',j)=6; x.up('s2','s1')={most};"
+                );
+                for solver in ["auto", "ipopt", "auglag"] {
+                    let Some((status, _)) = balanced_by(solver, 2, cells, term, &more) else {
+                        return;
+                    };
+                    assert_eq!(status, expected, "{solver} {term} {most}");
+                }
+            }
+        }
     }
 
     #[test]

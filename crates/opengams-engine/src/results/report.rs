@@ -1,6 +1,6 @@
 //! Host-facing solve diagnostics computed while the generated rows and
 //! point still exist. Nothing here participates in solver certification.
-use super::{Labels, Problem, Solution, Solve};
+use super::{Labels, Problem, Solution, Solve, written};
 use serde_json::{Value, json};
 
 fn diagnostics(problem: &Problem, x: &[f64]) -> Option<(usize, f64)> {
@@ -59,19 +59,48 @@ fn equation_gap(problem: &Problem, x: &[f64], labels: &Labels) -> Option<Value> 
     ]))
 }
 
+/// The year that the model belongs to, from the labels of its rows and columns.
+pub(crate) fn year<'a>(p: &Problem, labels: &'a Labels) -> Option<&'a String> {
+    p.rows
+        .iter()
+        .map(|r| &r.key)
+        .chain(p.cols.iter().map(|v| &v.key))
+        .filter_map(|key| labels.spelling.get(*key.last()? as usize))
+        .find(|last| {
+            last.len() == 4
+                && last.bytes().all(|b| b.is_ascii_digit())
+                && ("1900"..="2200").contains(&last.as_str())
+        })
+}
+
 impl Solution {
+    pub(crate) fn silent(&self) -> bool {
+        self.message.is_empty() || self.message.ends_with(": ")
+    }
+
+    /// Say why a solution was withheld.
+    pub(crate) fn unconfirmed(&mut self, reason: &str) {
+        if self.silent() {
+            self.message += "No solution confirmed";
+        }
+        self.message += "; ";
+        self.message += reason;
+    }
+
+    /// Say what an integer solution lacks that is not called optimal.
+    pub(crate) fn describe_integer_solution(&mut self) {
+        if self.model_status == 8 && self.solve_status == 1 && self.silent() {
+            // A search that ended at its gap leaves a bound.
+            self.message += if self.bound.is_some() {
+                "Integer solution found"
+            } else {
+                "Integer solution found, but not proven optimal. Use tighter bounds"
+            };
+        }
+    }
+
     pub(super) fn report(&self, s: &Solve, p: &Problem, labels: &Labels, elapsed: f64) -> Value {
-        let year = p
-            .rows
-            .iter()
-            .map(|r| &r.key)
-            .chain(p.cols.iter().map(|v| &v.key))
-            .filter_map(|key| labels.spelling.get(*key.last()? as usize))
-            .find(|last| {
-                last.len() == 4
-                    && last.bytes().all(|b| b.is_ascii_digit())
-                    && ("1900"..="2200").contains(&last.as_str())
-            });
+        let year = year(p, labels);
         let feasible = matches!(self.model_status, 1 | 2 | 8 | 16) && !self.primal.is_empty();
         let stats = {
             #[cfg(feature = "native")]
@@ -87,7 +116,7 @@ impl Solution {
             "model_name":s.name,"problem_type":s.kind.to_ascii_uppercase(),"year":year,
             "num_eqs":p.rows.len(),"num_vars":p.cols.len(),"solver_name":self.solver,
             "solve_status_code":self.solve_status,"model_status_code":self.model_status,
-            "is_optimal":matches!(self.model_status,1|2|16),"has_feasible_solution":feasible,
+            "is_optimal":self.optimal(),"has_feasible_solution":feasible,
             "primal_violations":stats.map_or(usize::from(!feasible),|v|v.0),
             "iterations":self.iterations,"solve_time":elapsed,
             "objective_value":self.objective,"max_residual":stats.map(|v|v.1)
@@ -97,17 +126,96 @@ impl Solution {
         {
             report["equation_gap"] = gap;
         }
+        let redefined = self.redefined(&s.kind, p);
+        let names: Vec<_> = redefined
+            .map(|r| crate::generate::full(labels, &r.name, &r.key))
+            .collect();
+        if !names.is_empty() {
+            report["redefined"] = json!(names);
+        }
+        if let Some(retry) = self.retry {
+            report["ipopt_retry"] = json!(retry);
+        }
         if !self.message.is_empty() {
             report["message"] = json!(self.message);
         }
         report
     }
+
+    /// What the statuses say, where the solver has said nothing.
+    pub(crate) fn ending(&self) -> &'static str {
+        match (self.solve_status, self.solver.as_str(), self.model_status) {
+            (2, ..) => "Stopped at the iteration limit",
+            (3 | 4, ..) if self.node_limit => "Stopped at the node limit",
+            (3, ..) => "Stopped at the time limit",
+            (_, "highs" | "scipy", 1) => "HighsModelStatus.kOptimal",
+            (_, "highs" | "scipy", 3) => "HighsModelStatus.kUnbounded",
+            (_, "highs" | "scipy", 4 | 10) => "HighsModelStatus.kInfeasible",
+            (_, "highs" | "scipy", _) => "No solution confirmed",
+            (.., 1) => "Optimal solution found",
+            (.., 2) => "Locally optimal solution found",
+            (.., 3) => "Model is unbounded",
+            (.., 4 | 10) => "Model is infeasible",
+            (.., 5) => "No feasible point found near the start",
+            (.., 8) => "Integer solution found",
+            (.., 16) => "Solution found",
+            _ => "No solution confirmed",
+        }
+    }
+
+    /// Name the solver that ran, and say how the solve ended if nothing did yet.
+    pub(super) fn finish(&self, report: &mut Value) {
+        let mut message = self.message.clone();
+        if self.solver == "check-only" {
+            message = "Model checked (solve skipped)".into();
+        } else if message.is_empty() || [": ", "; ", ". "].iter().any(|end| message.ends_with(end))
+        {
+            message += self.ending();
+            let worst = report["max_residual"].as_f64().filter(|x| *x != 0.);
+            if let Some(worst) = worst.filter(|_| !matches!(self.model_status, 1 | 2 | 3 | 8 | 16))
+            {
+                let worst = crate::listing::solve::scientific(worst, 3);
+                message += &format!(" (largest violation = {worst})");
+            }
+        }
+        message += &self.caution();
+        if self.solver == "scipy" {
+            // the same library, called with other settings
+            report["solver_name"] = json!("highs");
+            message += " (with the settings of SciPy)";
+        }
+        if !self.notice.is_empty() {
+            message = format!("{}; {message}", self.notice);
+        }
+        report["message"] = json!(message);
+    }
+}
+
+fn step_value(p: &Problem, step: &crate::algebra::Step) -> Value {
+    use crate::algebra::Step;
+    use crate::arithmetic::number;
+    match *step {
+        Step::Number(x) => json!(["number", number(x)]),
+        Step::Column(j) => json!(["column", j]),
+        Step::Absent(j) => {
+            let [low, high] = p
+                .omitted
+                .get(&j)
+                .copied()
+                .unwrap_or([f64::NEG_INFINITY, f64::INFINITY]);
+            json!(["absent", [j, number(low), number(high)]])
+        }
+        Step::Neg => json!(["unary", "-"]),
+        Step::Function(f) => json!(["unary", f]),
+        Step::Binary(op) => json!(["binary", op.text()]),
+        Step::Extremum(min) => json!(["binary", if min { "min" } else { "max" }]),
+        Step::SmoothMin(sin) => json!(["smooth", if sin { "ncpvusin" } else { "ncpvupow" }]),
+    }
 }
 
 /// Snapshot generated rows here, before a later solve changes symbols.
 /// Flat postfix instructions keep deeply nested expressions out of JSON recursion.
-pub(super) fn problem(rt: &crate::runtime::Runtime<'_>, s: &Solve, p: &Problem) -> Value {
-    use crate::algebra::Step;
+pub(crate) fn problem(rt: &crate::runtime::Runtime<'_>, s: &Solve, p: &Problem) -> Value {
     use crate::arithmetic::number;
     use crate::fields::SCALE;
     let columns = p
@@ -115,8 +223,12 @@ pub(super) fn problem(rt: &crate::runtime::Runtime<'_>, s: &Solve, p: &Problem) 
         .iter()
         .map(|c| {
             let v = &rt.vars[&c.name];
+            // .prior = inf relaxes a single discrete variable
+            let relaxed = !c.integer && matches!(v.kind.as_str(), "integer" | "binary");
+            let kind = if relaxed { "positive" } else { &v.kind };
+            let scale = if relaxed { 1. } else { v.get(SCALE, &c.key) };
             json!({"lower":number(c.lo),"upper":number(c.up),"initial":number(c.initial),
-               "type":v.kind,"scale":number(v.get(SCALE,&c.key)),"description":v.description})
+               "type":kind,"scale":number(scale),"description":v.description})
         })
         .collect::<Vec<_>>();
     let rows = p
@@ -129,34 +241,116 @@ pub(super) fn problem(rt: &crate::runtime::Runtime<'_>, s: &Solve, p: &Problem) 
             if let Some(a) = &r.affine {
                 row["terms"] = a.ordered().map(|(j, x)| json!([j, number(x)])).collect();
             } else {
-                row["steps"] = r
-                    .folded
+                row["steps"] = r.folded.iter().map(|step| step_value(p, step)).collect();
+            }
+            if written::differs(r) {
+                row["written"] = r
+                    .expression
                     .iter()
-                    .map(|step| match *step {
-                        Step::Number(x) => json!(["number", number(x)]),
-                        Step::Column(j) => json!(["column", j]),
-                        Step::Absent(j) => json!(["absent", j]),
-                        Step::Neg => json!(["unary", "-"]),
-                        Step::Function(f) => json!(["unary", f]),
-                        Step::Binary(op) => json!(["binary", op.text()]),
-                        Step::Extremum(min) => json!(["binary", if min { "min" } else { "max" }]),
-                        Step::SmoothMin(sin) => {
-                            json!(["smooth", if sin { "ncpvusin" } else { "ncpvupow" }])
-                        }
-                    })
+                    .map(|step| step_value(p, step))
                     .collect();
             }
             row
         })
         .collect::<Vec<_>>();
-    json!({"objective":s.objective,"maximize":s.maximize,"options":p.options,
-        "columns":columns,"rows":rows})
+    let mut out = json!({"objective":s.objective,"maximize":s.maximize,"options":p.options,
+        "columns":columns,"rows":rows});
+    if !p.branches.is_empty() {
+        out["one_branch"] = json!(true);
+    }
+    if !p.open.undecided.is_empty() {
+        out["undecided"] = json!(p.open.undecided);
+    }
+    if let Some((name, off)) = &p.open.missed {
+        out["missed"] = json!([[number(*off), name]]);
+    }
+    if let Some(name) = &p.open.doubtful {
+        out["doubtful"] = json!([name]);
+    }
+    out
 }
 
 #[cfg(test)]
 mod tests {
     use crate::{Job, Options, Output, run};
     use serde_json::json;
+    #[test]
+    fn a_relaxed_discrete_variable_is_reported_as_continuous() {
+        let out = crate::run(&crate::Job {
+            source: "integer variables x,y; variable z; equation e; e..z=e=x+y; x.up=3.5; y.up=2;
+                x.prior=inf; model m/all/; solve m using mip max z;"
+                .into(),
+            options: crate::Options {
+                output: crate::Output::Detailed,
+                check_only: true,
+                ..Default::default()
+            },
+        });
+        let columns = &out["solves"][0]["problem"]["columns"];
+        let types: Vec<_> = (0..3).map(|j| columns[j]["type"].as_str()).collect();
+        assert_eq!(types, [Some("free"), Some("positive"), Some("integer")]);
+        assert_eq!(columns[1]["scale"], 1.);
+    }
+    #[cfg(feature = "native")]
+    #[test]
+    fn a_verdict_names_its_reason() {
+        if !opengams_native::HAS_HIGHS || !opengams_native::precise::available() {
+            return;
+        }
+        for (model, using, status, reason) in [
+            (
+                "x.fx(i)=2; e(i)..x(i)=e=5;",
+                "lp min z",
+                4,
+                "Equation e(a) has only fixed variables or terms that cancel and is infeasible by 3",
+            ),
+            (
+                "e(i)..round(1e16+1-1e16)=e=1; x.up(i)=1;",
+                "lp min z",
+                6,
+                "No solution confirmed; e(a) with only fixed variables or terms that cancel",
+            ),
+            (
+                "e(i)..round(1e16+1-1e16)=g=1; x.up(i)=1;",
+                "lp min z",
+                6,
+                "No solution confirmed; e(a) with only fixed variables or terms that cancel",
+            ),
+            (
+                "e(i)..-round(1e16+1-1e16)=l=-1; x.up(i)=1;",
+                "lp min z",
+                6,
+                "No solution confirmed; e(a) with only fixed variables or terms that cancel",
+            ),
+            (
+                "e(i)..round(1e16+1-1e16)=l=0; x.up(i)=1;",
+                "lp min z",
+                7,
+                "No solution confirmed; e(a) with only fixed variables or terms that cancel",
+            ),
+            (
+                "e(i)$(sqrt(2)*sqrt(2)-2>0)..z=g=1; z.lo=0;",
+                "lp min z",
+                7,
+                "No solution confirmed; terms cancel in a condition",
+            ),
+        ] {
+            let out = run(&Job {
+                source: format!(
+                    "set i/a/; variable x(i),z; equation o,e(i); o..z=g=sum(i,x(i)); x.lo(i)=0; {model} \
+                     model m/all/; solve m using {using};"
+                ),
+                options: Options {
+                    output: Output::Detailed,
+                    ..Default::default()
+                },
+            });
+            let solve = &out["solves"][0];
+            assert_eq!(solve["model_status"], status, "{out}");
+            let message = solve["report"]["message"].as_str().unwrap_or_default();
+            assert!(message.starts_with(reason), "{out}");
+        }
+    }
     #[test]
     fn detailed_keeps_each_generated_problem() {
         let out = run(&Job {
@@ -175,12 +369,21 @@ mod tests {
         };
         let full = run(&job);
         assert!(full.get("before").is_some(), "{full}");
+        job.options.packed = true;
+        let packed = run(&job);
+        assert!(packed.get("before").is_none());
+        assert_eq!(packed["solves"], full["solves"]);
+        assert_eq!(packed["state"]["sets"]["i"]["records"]["count"], 1);
+        job.options.packed = false;
         job.options.output = Output::Replay;
         let replay = run(&job);
         assert!(replay["solves"][0].get("problem").is_none());
         assert!(replay.get("initial_params").is_none());
         assert!(replay["before"].get("formats").is_none());
-        assert_eq!(replay["solves"][0]["report"], full["solves"][0]["report"]);
+        let mut told = full["solves"][0]["report"].clone();
+        let message = told.as_object_mut().unwrap().remove("message");
+        assert_eq!(message, Some(json!("Model checked (solve skipped)")));
+        assert_eq!(replay["solves"][0]["report"], told);
         job.options.output = Output::Summary;
         let summary = run(&job);
         assert!(summary.get("before").is_none() && summary.get("state").is_none());

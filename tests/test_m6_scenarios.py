@@ -183,7 +183,8 @@ class HandoffTests(WorkDir):
             with self.subTest(load=load):
                 ctx = self.run_gams(reader.format("blue, Green, red", load))
                 self.assertEqual(ctx.params["ok"].get(()), 4.0)
-                with self.assertRaisesRegex(OpenGAMSError, "acronym red is not declared"):
+                # At execution time the program itself names the missing acronym first
+                with self.assertRaisesRegex(OpenGAMSError, "acronym red is not declared|Undeclared symbol 'red'"):
                     self.run_gams(reader.format("green", load))
 
     def test_loaded_zero_replaces_the_data_of_a_scalar(self):
@@ -289,7 +290,8 @@ class LateDomainTests(WorkDir):
                     with self.assertRaisesRegex(OpenGAMSError, "'p' changes its dimension|'p' already got its data"):
                         runtime.run_source("\n".join(("Set i / u, v /, m(i,i) / u.v /;", first, mode, second)))
                     if "p('v')" in first:
-                        self.assertEqual(runtime.ctx.params["p"].values, {})
+                        kept = runtime.ctx.params.get("p")  # the Rust engine keeps nothing of a refused program
+                        self.assertFalse(kept and kept.values)
         for lines, values in (("Parameter p(m); Parameter p(i,i); p('u','v') = 2;", {("u", "v"): 2.0}),
                               ("Parameter p(i,i); Parameter p(m) / u.v 2 /;", {("u", "v"): 2.0}),
                               ("Parameter p; Parameter p(i) / u 1 /;", {("u",): 1.0}),

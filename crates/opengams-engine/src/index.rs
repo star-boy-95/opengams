@@ -12,7 +12,7 @@ pub(crate) use join::MAX_VISITS;
 use join::{Drivers, Join, count_visit, too_dense};
 pub(crate) use value::Value as AssignmentValue;
 
-use crate::arithmetic::{self, Op, flag, truth};
+use crate::arithmetic::{self, Op, every, flag, truth};
 use crate::ast::*;
 use crate::error::{Diagnostic, Result};
 use crate::runtime::{Env, Runtime};
@@ -131,6 +131,12 @@ impl Domain {
                     self.implied.push(id);
                 }
             }
+            Expr::Binary(Op::Add | Op::Sub | Op::Lag | Op::Lead, ..) => {
+                return Err(Diagnostic::eval(
+                    line,
+                    "Lag/lead is not allowed in the index of an indexed operation or a loop. Write a condition: sum((i,t)$a(i,t+1), ...) and not sum(a(i,t+1), ...)",
+                ));
+            }
             _ => return Err(Diagnostic::gap(line, "index domain expression")),
         }
         Ok(())
@@ -171,16 +177,14 @@ impl Domain {
                 env.bind(&r.name, key, true);
             }
         }
-        for (i, &cond) in self.filters.iter().enumerate() {
-            let holds = match guards.get_mut(i) {
-                Some(guard) => guard.holds(rt, env)?,
-                None => rt.domain_guard(cond, env)?,
-            };
-            if !holds {
-                return Ok(false);
-            }
-        }
-        Ok(true)
+        every(
+            rt,
+            self.filters.iter().enumerate(),
+            |(i, &cond)| match guards.get_mut(i) {
+                Some(guard) => guard.holds(rt, env),
+                None => rt.domain_guard(cond, env),
+            },
+        )
     }
     /// A sum's outer dollar conditions select tuples before the term
     /// is evaluated. Other aggregates keep their conditional zero terms.
@@ -676,15 +680,10 @@ impl Runtime<'_> {
                 self.set_lookup(r, env, true).map(truth)
             }
             Expr::Chain(ref chain) if chain.links.first().is_some_and(|s| s.op == Op::And) => {
-                for part in chain.operands() {
-                    if !self.domain_guard(part, env)? {
-                        return Ok(false);
-                    }
-                }
-                Ok(true)
+                every(self, chain.operands(), |part| self.domain_guard(part, env))
             }
             Expr::Binary(Op::And, first, second) | Expr::Binary(Op::When, second, first) => {
-                Ok(self.domain_guard(first, env)? && self.domain_guard(second, env)?)
+                every(self, [first, second], |part| self.domain_guard(part, env))
             }
             _ => self.condition(id, env),
         }
@@ -699,6 +698,7 @@ impl Runtime<'_> {
         line: usize,
     ) -> Result<f64> {
         let mut plan = Domain::build(self, &[domain], env, true, line)?;
+        let term = body;
         if name == "sum" {
             body = plan.sum_body(self, body);
             if let Some(value) = plan.parameter_sum(self, body, env, line) {
@@ -708,17 +708,84 @@ impl Runtime<'_> {
         }
         plan.unordered = name != "sum" && name != "prod";
         let mut acc = neutral(name);
-        plan.walk(self, env, &mut |scope| {
-            let x = self.eval(body, scope)?;
+        let walked = plan.walk(self, env, &mut |scope| {
+            let x = self
+                .eval(body, scope)
+                .map_err(|why| self.unguarded(name, body, why))?;
             acc = accumulate(name, acc, x, line)?;
             Ok(())
-        })?;
-        Ok(acc)
+        });
+        match walked {
+            Ok(()) => Ok(acc),
+            Err(why) => self.settled_sum(name, domain, term, env, why),
+        }
     }
+    /// A sum with an undecided condition. A term of 0 is 0 with and without
+    /// it, so the error stays only if a term that is not 0 depends on it.
+    fn settled_sum(
+        &self,
+        name: &str,
+        domain: Id,
+        mut body: Id,
+        env: &Env,
+        why: Diagnostic,
+    ) -> Result<f64> {
+        let why = self.skips(domain, self.skips(body, why));
+        if !why.undecided || name != "sum" {
+            return Err(why);
+        }
+        let mut plan = Domain::build(self, &[domain], env, true, why.line)?;
+        body = plan.sum_body(self, body);
+        let conditions = std::mem::take(&mut plan.filters);
+        let mut total = neutral(name);
+        plan.walk(self, env, &mut |scope| {
+            let x = match every(self, &conditions, |&id| self.domain_guard(id, scope)) {
+                Ok(false) => return Ok(()),
+                Ok(true) => self.eval(body, scope)?,
+                Err(why) => {
+                    self.behind(body, why, scope)?;
+                    return Ok(());
+                }
+            };
+            total = accumulate(name, total, x, why.line)?;
+            Ok(())
+        })?;
+        Ok(total)
+    }
+    /// The condition of one factor, as in `sum(i, 1$x(i)*x(i)**(-0.5))`, does
+    /// not leave out the term: the other factor is still evaluated.
+    fn unguarded(&self, name: &str, body: Id, mut why: Diagnostic) -> Diagnostic {
+        let exprs = &self.program.exprs;
+        let mut todo = vec![body];
+        while let Some(id) = todo.pop() {
+            match &exprs[id].expr {
+                Expr::Binary(Op::Mul | Op::Div, a, b) => todo.extend([*a, *b]),
+                Expr::Chain(chain) if chain.product() => todo.extend(chain.operands()),
+                Expr::Binary(Op::When, ..)
+                    if name == "sum" && why.message.starts_with("Division by zero") =>
+                {
+                    why.message.push_str(
+                        ". A $ condition on one factor does not leave out the term. If the zero is where the condition is false, move the condition to the index: sum(i$x(i), ...)",
+                    );
+                    break;
+                }
+                _ => {}
+            }
+        }
+        why
+    }
+
     pub fn label_text(&self, arg: Id, env: &Env) -> Result<String> {
         match &self.program.exprs[arg].expr {
             Expr::Text(text) => Ok(text.trim_end().to_ascii_lowercase()),
-            Expr::Ref(r) if r.args.is_empty() && matches!(r.attr.as_str(), "" | "tl") => {
+            Expr::Ref(r)
+                if matches!(r.attr.as_str(), "tl" | "te" | "ts")
+                    || r.name == "system" && !r.attr.is_empty() =>
+            {
+                let text = self.text_value(r, env, 0)?.unwrap_or_default();
+                Ok(text.to_ascii_lowercase())
+            }
+            Expr::Ref(r) if r.args.is_empty() && r.attr.is_empty() => {
                 let Some(k) = self.bound(r, env)? else {
                     return Ok(String::new());
                 };
@@ -840,6 +907,17 @@ mod tests {
             let out = sample(&format!("set i/a,b/;scalar s;s=sum(({indices}),1);"));
             assert_eq!(out["error"]["message"], "Duplicate controlling index 'i'");
         }
+    }
+
+    #[test]
+    fn sameas_reads_the_explanatory_text_of_a_label() {
+        let out = sample(
+            "set t /a 'Coal', b 'gas'/; scalar n, m; n = sum(t$sameas(t.te,'coal'), ord(t));
+             m = sum(t$sameas(t.tl,'b'), ord(t));",
+        );
+        let params = &out["state"]["params"];
+        assert_eq!(params["n"]["records"], json!([[[], 1.]]), "{out}");
+        assert_eq!(params["m"]["records"], json!([[[], 2.]]));
     }
 
     #[test]

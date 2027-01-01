@@ -151,7 +151,12 @@ impl Model<'_> {
             } else {
                 let mut m = check.solver(self)?;
                 let out = m.run(clock, left)?;
-                verdict(m.finish(out, clock, s.line).ok()?, x.len(), left, clock)?
+                verdict(
+                    m.finish(out, clock, s.line, true).ok()?,
+                    x.len(),
+                    left,
+                    clock,
+                )?
             };
             candidate.iterations += used;
             let y = check.restore(other)?;

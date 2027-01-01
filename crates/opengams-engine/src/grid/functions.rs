@@ -118,7 +118,7 @@ impl Runtime<'_> {
         let result = match name {
             "handlestatus" => grid.jobs.get(&id).map_or(0., |j| j.status().into()),
             "handlecollect" => grid.collect(id)?,
-            "handledelete" => grid.delete(n),
+            "handledelete" => grid.delete(n)?,
             "handlesubmit" => grid.resubmit(n)?,
             _ => return Err(Diagnostic::gap(line, "unknown handle operation")),
         };

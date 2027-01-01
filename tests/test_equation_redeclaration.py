@@ -33,9 +33,22 @@ class Case(unittest.TestCase):
         self.runtime = GAMSRuntime(base_dir=str(self.dir))
         return self.runtime.run_source(HEAD + "\n".join(lines) + "\n")
 
+    def then(self, *lines):
+        """The next program of the same runtime. The Rust engine keeps nothing of a program that it refuses before the first statement."""
+        return self.runtime.run_source("\n".join(lines) + "\n")
+
     @property
     def equation(self):
         return self.runtime.ctx.eqs["e"]
+
+    def sense(self):
+        """The definition of e that the next program finds."""
+        try:
+            ctx = self.then("Model probe / obj, e /; Solve probe using lp minimizing z;")
+        except OpenGAMSError as exc:
+            self.assertIn("never defined", str(exc))
+            return None
+        return next(row.sense.value for row in ctx.solves[-1].problem.equations if row.symbol == "e")
 
 
 class RedeclarationTests(Case):
@@ -141,14 +154,18 @@ class RejectionTests(Case):
         for rows, other in ((ROWS, "e(i).. x(i) =g= 9;"), (SCALAR, "e.. y =e= 9;")):
             for mode in MODES[:2]:
                 with self.subTest(rows=rows, mode=mode):
+                    self.run_lines("Equation e;", rows)
                     with self.assertRaisesRegex(OpenGAMSError, "'e' is already defined"):
-                        self.run_lines("Equation e;", rows, mode, other)
-                    self.assertEqual(self.equation.definition.sense, rows.split()[2])
+                        self.then(mode, other)
+                    self.assertEqual(self.sense(), rows.split()[2])
             ctx = self.run_lines("Equation e;", rows, "$onMultiR", other, SOLVE)
             self.assertAlmostEqual(ctx.vars["z"].level[()], 18.0 if rows == ROWS else 9.0)
         with self.assertRaisesRegex(OpenGAMSError, "changes its dimension"):
             self.run_lines("Equation e;", SCALAR, "$onMultiR", ROWS)
-        self.assertEqual(self.equation.definition.sense, "=e=")
+        self.run_lines("Equation e;", SCALAR)
+        with self.assertRaisesRegex(OpenGAMSError, "error 148"):  # now it is known as a scalar
+            self.then("$onMultiR", ROWS)
+        self.assertEqual(self.sense(), "=e=")
 
 
 class ModelTests(Case):
@@ -224,30 +241,35 @@ class HeadLabelTests(Case):
     def test_first_definition(self):
         for declared, head in self.BAD:
             with self.subTest(declared=declared, head=head):
+                self.run_lines(declared)
                 with self.assertRaisesRegex(OpenGAMSError, "Domain violation for 'e'"):
-                    self.run_lines(declared, f"{head}.. y =l= 3;")
-                self.assertIsNone(self.equation.definition)
+                    self.then(f"{head}.. y =l= 3;")
+                self.assertIsNone(self.sense())
 
     def test_replacement(self):
         good = {"Equation e(i);": "e(i)", "Equation e(i,i);": "e(i,ii)", "Equation e(m);": "e(m)", "Equation e(m,i);": "e(m,ii)"}
         for declared, head in self.BAD:
             for first in (declared, "Equation e;"):
                 with self.subTest(first=first, declared=declared, head=head):
+                    self.run_lines(first, f"{good[declared]}.. y =g= 1;")
                     with self.assertRaisesRegex(OpenGAMSError, "Domain violation for 'e'"):
-                        self.run_lines(first, f"{good[declared]}.. y =g= 1;", "$onMultiR", f"{head}.. y =l= 3;")
-                    self.assertEqual(self.equation.definition.sense, "=g=")
+                        self.then("$onMultiR", f"{head}.. y =l= 3;")
+                    self.assertEqual(self.sense(), "=g=")
 
     def test_late_domain(self):
         for declared, head in self.BAD[:4] + self.BAD[5:7]:
             with self.subTest(declared=declared, head=head):
+                self.run_lines("Equation e;", f"{head}.. y =l= 3;")
+                domain = self.equation.domain
                 with self.assertRaisesRegex(OpenGAMSError, "Domain violation for 'e'"):
-                    self.run_lines("Equation e;", f"{head}.. y =l= 3;", declared)
-                self.assertTrue(self.equation.domain_inferred)
+                    self.then(declared)
+                self.assertEqual((self.equation.domain, self.sense()), (domain, "=l="))
 
     def test_failed_replacement_is_not_exported(self):
         lines = ("Equation e(i);", "e(i).. y =g= 1;", "e.l('u') = 4;")
+        self.run_lines(*lines)
         with self.assertRaisesRegex(OpenGAMSError, "'w' is not a member of set 'i'"):
-            self.run_lines(*lines, "$onMultiR", "e('w').. y =l= 3;", "Equation e(i);", "execute_unload 'bad.gdx', e;")
+            self.then("$onMultiR", "e('w').. y =l= 3;", "Equation e(i);", "execute_unload 'bad.gdx', e;")
         self.assertFalse((self.dir / "bad.gdx").exists())
         kept = export_symbol(self.runtime.ctx, "e", {})
         self.run_lines(*lines, "execute_unload 'good.gdx', e;")
@@ -273,11 +295,10 @@ class HeadSetTests(Case):
 
     def test_replacement_reported_in_the_audit(self):
         lines = ("Sets a / u /, b / w /, ab(a,b) / u.w /; Alias (a,k);", "Equation e(a,a);", "e(a,k).. y =g= 1;")
-        self.runtime = GAMSRuntime()
+        self.run_lines(*lines)
         with self.assertRaisesRegex(OpenGAMSError, "'e': it is declared over 'a', but 'ab' is used here"):
-            self.run_lines(*lines)
-            self.runtime.run_source("$onMultiR\ne(ab).. y =l= 3;")
-        self.assertEqual((self.equation.definition.sense, self.equation.domain), ("=g=", ["a", "a"]))
+            self.then("$onMultiR", "e(ab).. y =l= 3;")
+        self.assertEqual((self.equation.domain, self.sense()), (["a", "a"], "=g="))
         self.assertAlmostEqual(self.run_lines(*lines, SOLVE).vars["y"].level[()], 1.0)
 
     def test_rejected(self):
@@ -292,15 +313,16 @@ class HeadSetTests(Case):
             for lines, kept in ((("Equation e(%s);" % domain,), None),
                                 (("Equation e(%s);" % domain, f"{good}.. y =g= 1;", "$onMultiR"), "=g=")):
                 with self.subTest(domain=domain, head=head, replaced=kept):
+                    self.run_lines(self.SETS, *lines)
                     with self.assertRaisesRegex(OpenGAMSError, message):
-                        self.run_lines(self.SETS, *lines)
-                        self.runtime.run_source(f"$onMultiR\ne({head}).. y =l= 3;")
-                    definition = self.equation.definition
-                    self.assertEqual(definition and definition.sense, kept)
+                        self.then("$onMultiR", f"e({head}).. y =l= 3;")
+                    self.assertEqual(self.sense(), kept)
             with self.subTest(domain=domain, head=head, late=True):
+                self.run_lines(self.SETS, "Equation e;", f"e({head}).. y =l= 3;")
+                before = self.equation.domain
                 with self.assertRaisesRegex(OpenGAMSError, message):
-                    self.run_lines(self.SETS, "Equation e;", f"e({head}).. y =l= 3;", f"Equation e({domain});")
-                self.assertTrue(self.equation.domain_inferred)
+                    self.then(f"Equation e({domain});")
+                self.assertEqual((self.equation.domain, self.sense()), (before, "=l="))
 
     def test_halves_of_two_tuples_are_not_a_tuple(self):
         for lines in (("Equation e(i,m,i);", "e(m,mm).. y =g= 1;"), ("Parameter q(i,m,i);", "q(m,mm) = 1;")):
@@ -314,11 +336,12 @@ class HeadSetTests(Case):
         lines = (self.SETS, "Scalar one / 1 /;", "Equation e(i,m,i);", "e('u',m,'v').. y =g= 1;")
         for cond in ("1", "(1 and 2)", "(not 0)", "(2 > 1)", "(1 or one)", "(one or 1)", "(one imp 1)", "(0 imp one)", "1$1", "(1$1)", "yes",
                      "eps", "inf", "(1 xor 0)", "(0 eqv 0)", "(max(1,2) = 2)", "sameas('a','a')", "rel_gt(2,1)", "bool_not(0)"):
-            for head in ((f"$onMultiR\ne(m,mm)${cond}.. y =l= 3;"), f"Equation f(i,m,i); f(m,mm)${cond}.. y =l= 3;"):
+            for head in (f"$onMultiR\ne(m,mm)${cond}.. y =l= 3;", f"Equation f(i,m,i); f(m,mm)${cond}.. y =l= 3;"):
                 with self.subTest(head=head):
+                    self.run_lines(*lines)
                     with self.assertRaisesRegex(OpenGAMSError, "'v.u' is not a member of set 'm'"):
-                        self.run_lines(*lines, head)
-                    self.assertEqual(self.equation.definition.sense, "=g=")
+                        self.then(head)
+                    self.assertEqual(self.sense(), "=g=")
                     if "f" in self.runtime.ctx.eqs:
                         self.assertIsNone(self.runtime.ctx.eqs["f"].definition)
         self.assertAlmostEqual(self.run_lines(*lines, SOLVE).vars["y"].level[()], 1.0)
@@ -383,7 +406,7 @@ class FailedDeclarationTests(Case):
             with self.assertRaisesRegex(OpenGAMSError, "Domain violation"):
                 self.runtime.run_source("Positive Variable w(i);")
         kept = self.runtime.ctx.vars["w"]
-        self.assertEqual((kept.lower.default, kept.lower.blanket, kept.lower.base, dict(kept.lower)), (5.0, True, float("-inf"), {}))
+        self.assertEqual((kept.var_type.value, [kept.lower[key,] for key in ("u", "v", "outside")]), ("free", [5.0] * 3))
 
     def test_equations(self):
         self.rejects("changes its dimension", "Equations e(i), f(i) 'text'; e(i).. y =g= 1;", "Equations new, f, e 'late', e(i,i);")
@@ -408,8 +431,9 @@ class FailedDeclarationTests(Case):
             ("Alias (i,a,red);", "already declared as acronym"), ("Alias (i,a,out);", "already declared as file"),
         ):
             with self.subTest(statement=statement):
+                self.run_lines(before)
                 with self.assertRaisesRegex(OpenGAMSError, message):
-                    self.run_lines(before, statement)
+                    self.then(statement)
                 self.assertEqual(self.runtime.ctx.aliases, {"ii": "i", "all": "*"})
         ctx = self.run_lines("Alias (i,a,a,i), (*,all), (all,every)\n(a,b); Alias (b,i); Alias (*,all,*);")
         self.assertEqual(ctx.aliases, {"ii": "i", "a": "i", "all": "*", "every": "*", "b": "i"})
@@ -454,20 +478,22 @@ class FailedDeclarationTests(Case):
                     with self.subTest(first=firsts[0], second=second):
                         with self.assertRaisesRegex(OpenGAMSError, f"'k' is already declared as {kind}, so it cannot be declared as {other}|"
                                                     "already a set|multiple distinct sets"):
-                            self.run_lines(firsts[0], second)
+                            self.run_lines(firsts[0])
+                            self.then(second)
                         if second == "k.. y =e= 1;":  # refused before the program runs
                             continue
                         ctx = self.runtime.ctx
                         tables = {"alias": ctx.aliases, "set": ctx.sets, "parameter": ctx.params, "variable": ctx.vars, "equation": ctx.eqs,
-                                  "model": ctx.models, "acronym": ctx.acronyms, "file": self.runtime.put.files}
-                        self.assertEqual([name for name, table in tables.items() if "k" in table], [kind])
+                                  "model": ctx.models, "acronym": ctx.acronyms}
+                        self.assertEqual([name for name, table in tables.items() if "k" in table], [kind] if kind != "file" else [])
                         self.assertFalse([name for name, table in tables.items() if "new" in table])
 
     def test_set_under_the_name_of_an_alias(self):
         for mode in MODES:
             with self.subTest(mode=mode):
                 with self.assertRaisesRegex(OpenGAMSError, "'a' is already declared as alias, so it cannot be declared as set"):
-                    self.run_lines("Alias (i,a);", mode, "Set new / x /, a / w /;")
+                    self.run_lines("Alias (i,a);")
+                    self.then(mode, "Set new / x /, a / w /;")
                 ctx = self.runtime.ctx
                 self.assertEqual((ctx.resolve_set("a").elements, "new" in ctx.sets), ([("u",), ("v",)], False))
 
@@ -599,8 +625,9 @@ class DataFileTests(Case):
         for load in self.LOADS[:1]:
             for again, message in (("Equation e(sub);", "Domain violation"), ("Equation e(m);", "changes its dimension")):
                 with self.subTest(load=load, again=again):
+                    self.run_lines(load)
                     with self.assertRaisesRegex(OpenGAMSError, message):
-                        self.run_lines(load, again)
+                        self.then(again)
                     self.assertEqual((self.equation.type_letter, self.equation.level), ("g", {("u",): 5.0, ("v",): 5.0}))
 
 

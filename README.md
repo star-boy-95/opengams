@@ -4,7 +4,7 @@
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](https://github.com/star-boy-95/opengams/blob/main/LICENSE)
 [![Python 3.10+](https://img.shields.io/badge/Python-3.10%2B-3776AB.svg)](https://www.python.org/downloads/)
 
-OpenGAMS runs models written in the GAMS language (`.gms` files) without a GAMS installation. It is free, open source (MIT) and written in Python. It has its own solvers for small models and can use larger free solvers such as IPOPT and HiGHS. It reads and writes GDX files, and Excel files with an optional package.
+OpenGAMS runs models written in the GAMS language (`.gms` files) without a GAMS installation. It is free and open source (MIT), with Rust and Python engines. It has its own solvers for small models and can use larger free solvers such as IPOPT and HiGHS. It reads and writes GDX files, and Excel files with an optional package.
 
 You need a terminal (command window) for the steps below. You do not need to know Python.
 
@@ -19,7 +19,7 @@ On Linux and macOS:
 ```bash
 python3 -m venv opengams-env
 source opengams-env/bin/activate
-pip install "opengams[ipopt]"
+pip install "opengams[ipopt,excel]"
 ```
 
 On Windows (Command Prompt):
@@ -27,16 +27,16 @@ On Windows (Command Prompt):
 ```bat
 py -m venv opengams-env
 opengams-env\Scripts\activate
-pip install "opengams[ipopt]"
+pip install "opengams[ipopt,excel]"
 ```
 
 Repeat the second line, which activates the environment, in every new terminal. If the first line fails on Debian or Ubuntu, run `sudo apt install python3-venv` and try again.
 
-`[ipopt]` adds the solver IPOPT, which you want for nonlinear (CGE) models. `pip install opengams` alone also works and installs no other package. For Excel, HiGHS and other solvers, see [Installation](https://github.com/star-boy-95/opengams/blob/main/docs/GETTING_STARTED.md#1-installation).
+This installs IPOPT for nonlinear models, openpyxl for modern Excel files and xlrd for reading older `.xls` files. Use `.xlsx` for output. Run `opengams doctor` and check the IPOPT and openpyxl lines. For a smaller install, `pip install opengams` includes the matching engine package. See [Installation](https://github.com/star-boy-95/opengams/blob/main/docs/GETTING_STARTED.md#1-installation).
 
-### Try the optional Rust engine
+### The Rust engine
 
-OpenGAMS has a new, optional engine written in Rust that can run large models faster. Python remains the default in 0.7. Install `opengams-fast` in the same virtual environment (`pip install --upgrade "opengams[fast]"`), set `OPENGAMS_BACKEND=auto`, and check with `opengams doctor`. See the [Rust engine guide](https://github.com/star-boy-95/opengams/blob/main/docs/RUST_ENGINE.md) for platforms, details and how to switch back.
+Since 0.8.0, OpenGAMS runs programs in an engine written in Rust, which is [faster for most models](https://github.com/star-boy-95/opengams/blob/main/docs/RUST_ENGINE.md#whom-it-helps). `pip install opengams` brings it along. On computers without a ready-made package, OpenGAMS uses its Python engine. It also switches to Python for the few features that Rust does not have, where it is safe to start again. Otherwise it stops and says what to do. `opengams doctor` shows which one is active, and `OPENGAMS_BACKEND=python` goes back to Python. See the [Rust engine guide](https://github.com/star-boy-95/opengams/blob/main/docs/RUST_ENGINE.md).
 
 ## Run a model
 
@@ -132,7 +132,8 @@ OPTIMAL 50.0
 | --- | --- |
 | Model types | `LP`, `MIP`, `RMIP`, `NLP`, `DNLP`, `QCP`, `CNS`, `MCP`, `MINLP`, `MIQCP`, `RMINLP`, `RMIQCP` |
 | Built-in solvers | `simplex` (LP), `bnb` (MIP), `auglag` (NLP), `mcp` (MCP, CNS), `minlp` (MINLP) |
-| Optional solvers | IPOPT, HiGHS, SciPy, SCIP, Clarabel, GLPK, Bonmin |
+| Included in the Rust engine | HiGHS, Clarabel (optional with the Python engine) |
+| Optional solvers | IPOPT, SciPy, SCIP, GLPK, Bonmin |
 | Language | Sets, tables, equations, loops, `$` conditions, `$` directives, macros, `put` files, listings |
 | Data | GDX version 7, Excel (`gdxxrw`), GAMS Connect, CSV |
 
@@ -140,7 +141,7 @@ Not supported, among others: `MPEC` and MPSGE models, `SOS1`, `SOS2`, `SemiCont`
 
 ## Can I trust the results?
 
-- **Every solution is checked** against the equations of the model before OpenGAMS reports it as solved. For linear models, "optimal", "infeasible" and "unbounded" are proven. For nonlinear models, "locally optimal" rests on a numerical test, which [can fail in rare cases](https://github.com/star-boy-95/opengams/blob/main/docs/FEATURE_SUPPORT.md#ipopt-local-minima).
+- **Every solution is checked** against the equations of the model before OpenGAMS reports it as solved. For linear models without integer variables (`LP`), "optimal", "infeasible" and "unbounded" are proven. The Python engine proves this for the rounded coefficients: with square roots or other irrational coefficients, an infeasible model can [look unbounded](https://github.com/star-boy-95/opengams/blob/main/docs/FEATURE_SUPPORT.md#lp-and-mip-results) there. With integer or binary variables (`MIP`), OpenGAMS can also accept the solver's answer after checks, without a proof. For nonlinear models, "locally optimal" rests on a numerical test, which can fail in rare cases and gives no bound on the error: see the [known limits](https://github.com/star-boy-95/opengams/blob/main/docs/RUST_ENGINE.md#known-limits).
 - **MANAGE-WB** for Ghana, 2015–2050, agrees with GAMS 55.2: real GDP, nominal GDP and the exchange rate within 0.0001 (relative), sector output within 0.001. The run started from the balanced data of the GAMS run. For 110 of the 140 countries and regions of the model, OpenGAMS solves [all steps through 2016](https://github.com/star-boy-95/opengams/blob/main/docs/MANAGE_GUIDE.md#which-countries-run); these results have not been compared with GAMS. See the [comparison](https://github.com/star-boy-95/opengams/blob/main/docs/ROADMAP.md#m5-results-december-2026).
 - **Public models:** OpenGAMS accepted 155 of 304 public GAMS programs without changes, with a limit of 5 seconds each. Most of the others lack data files, need external commands or are parts of larger programs. This test does not compare results with GAMS. See the [corpus sweep](https://github.com/star-boy-95/opengams/blob/main/docs/CORPUS_SWEEP.md).
 
@@ -151,7 +152,7 @@ A GAMS model can start programs on your computer (`$call`, `execute`, embedded P
 ## Documentation
 
 - [Getting Started](https://github.com/star-boy-95/opengams/blob/main/docs/GETTING_STARTED.md): installation, commands, data files, choice of solver
-- [Rust engine guide](https://github.com/star-boy-95/opengams/blob/main/docs/RUST_ENGINE.md): optional faster engine, installation, limits and switching back
+- [Rust engine guide](https://github.com/star-boy-95/opengams/blob/main/docs/RUST_ENGINE.md): the default engine, its limits, and how to choose the Python engine
 - [MANAGE guide](https://github.com/star-boy-95/opengams/blob/main/docs/MANAGE_GUIDE.md): run MANAGE-WB, step by step
 - [Tutorials](https://github.com/star-boy-95/opengams/blob/main/docs/tutorials/README.md): five complete examples
 - [Feature list](https://github.com/star-boy-95/opengams/blob/main/docs/FEATURE_SUPPORT.md): what is supported, and how it differs from GAMS

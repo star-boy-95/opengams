@@ -19,11 +19,18 @@ import time
 import unittest
 from unittest import mock
 
-from opengams import run_gams
+try:
+    import resource
+except ImportError:  # Windows
+    resource = None
+
+from opengams import _backend, _native_client, run_gams
 from opengams.errors import EvaluationError, OpenGAMSError
 from opengams.gdx.model import EPS, NA, is_eps
 from opengams.lang import evaluator
 from opengams.lang.arith import ARITHMETIC, COMPARISONS, add, function, is_true, mul, neg
+
+RUST = _backend.select()[1] is not None  # the engine of run_gams and GAMSRuntime here
 
 INF = math.inf
 LABELS = {"i": ["i1", "i2", "i3", "i4"], "j": ["j1", "j2", "j3"], "k": ["k1", "k2"]}
@@ -35,6 +42,10 @@ PARAMS = {"a": "i", "b": "i", "r": "i", "t": "j", "u": "k", "c": "ij", "f": "ij"
 SPECIAL = "r"  # the only parameter whose data may be NA or infinite
 ORDERED = ("i", "ii", "s", "j", "k")  # static sets: lags and ord are allowed
 ERRORS = (EvaluationError, OverflowError)
+
+
+class Undecided(EvaluationError):
+    """`not` of NA or UNDF: an error only where its truth value matters."""
 
 
 def rank(key):
@@ -198,25 +209,48 @@ class Oracle:
         if kind == "mem":
             return self.key(x[2], env) in self.sets[x[1]]
         if kind == "not":
+            if RUST and x[1][0] in ("ref", "bin", "neg") and math.isnan(self.eval(x[1], env)):
+                raise Undecided("'not' of a missing value", 0)
             return not self.truth(x[1], env)
         if kind == "dollar":
-            return self.truth(x[2], env) and self.truth(x[1], env)
+            holds = self.known(x[2], env)
+            if holds is False:
+                return False
+            if not self.truth(x[1], env):
+                return False
+            if holds is None:
+                raise Undecided("'not' of a missing value", 0)
+            return True
         if kind == "and":
-            if self.truth(x[1], env):
+            left = self.known(x[1], env)
+            if left:
                 return self.truth(x[2], env)
+            if left is None:
+                if self.truth(x[2], env):
+                    raise Undecided("'not' of a missing value", 0)
+                return False
             try:
-                self.truth(x[2], env)
+                self.known(x[2], env)
             except ERRORS:  # an error after a false condition may go unnoticed, see FEATURE_SUPPORT.md
                 raise EvaluationError("order-dependent", 0) from None
             return False
         if kind == "or":
-            a, b = self.truth(x[1], env), self.truth(x[2], env)
-            return a or b
+            sides = self.known(x[1], env), self.known(x[2], env)
+            if True not in sides and None in sides:
+                raise Undecided("'not' of a missing value", 0)
+            return True in sides
         if kind == "sameas":
             return self.label(x[1], env) == self.label(x[2], env)
         if kind == "cmp":
             return COMPARISONS[x[1]](self.eval(x[2], env), self.eval(x[3], env))
         return is_true(self.eval(x, env))
+
+    def known(self, x, env):
+        """The truth value, or None if it hangs on `not` of a missing value."""
+        try:
+            return bool(self.truth(x, env))
+        except Undecided:
+            return None
 
     def eval(self, x, env):
         kind = x[0]
@@ -231,7 +265,15 @@ class Oracle:
         if kind == "neg":
             return neg(self.eval(x[1], env))
         if kind == "dollar":
-            return self.eval(x[1], env) if self.truth(x[2], env) else 0.0
+            holds = self.known(x[2], env)
+            if holds is False:
+                return 0.0
+            value = self.eval(x[1], env)
+            if holds is None:
+                if is_true(value):
+                    raise Undecided("'not' of a missing value", 0)
+                return 0.0
+            return value
         if kind == "val":
             raise EvaluationError("the labels are no numbers", 0)
         if kind == "ord":
@@ -786,10 +828,11 @@ class Equations(Generator):
                 diff = padd(left, {} if always == "rhs" else self.poly(rhs, env, hold), -1.0)
                 terms = {t: c for t, c in diff.items() if t and c != 0.0}
                 const = diff.get((), 0.0)
-                if hold and not terms:
-                    if not always and infeasible(sense, -const):
+                if not terms and (hold or RUST):  # the Rust engine leaves them out without holdFixed, too
+                    if always or not infeasible(sense, -const):
+                        continue
+                    if hold:
                         raise EvaluationError("infeasible row without variables", 0)
-                    continue
                 out.append((name, tuple(env[n] for n in names), "=n=" if always else sense, terms, const))
         return out
 
@@ -1092,7 +1135,8 @@ class Regressions(unittest.TestCase):
                 x.l(i) = ord(i);
                 x.l(i) = sum(j, x.l(j)) - x.l(i);
             """)
-        bulk.assert_any_call(ctx.vars["x"].level, [(("a",), 5), (("b",), 4), (("c",), 3)])
+        if not RUST:  # one update of the Python engine for all records
+            bulk.assert_any_call(ctx.vars["x"].level, [(("a",), 5), (("b",), 4), (("c",), 3)])
         self.assertEqual(list(ctx.vars["x"].level.items()), [(("a",), 5), (("b",), 4), (("c",), 3)])
 
         ctx = self.run_source("""
@@ -1209,15 +1253,27 @@ class Speed(unittest.TestCase):
             "loop((i,j,k)$m(i,j,k), c = c + 1; m(i,j,k) = no;); loop((i,j)$n(i,j,s), e = e + 1;);", limit=10.0)
         self.assertEqual([ctx.params[n].values[()] for n in "ce"], [2000.0, 400.0])
 
-    def growth(self, program, n=1500):
-        """Time for four times as many loop iterations, over the time for n: 4 when linear, 16 when quadratic."""
+    def used(self):
+        """The processor time so far. The Rust engine works in a child process, whose time counts once it has ended.
+        Windows does not tell it, so the clock has to do there."""
+        _native_client.close()
+        if resource is None:
+            return time.perf_counter()
+        children = resource.getrusage(resource.RUSAGE_CHILDREN)
+        return time.process_time() + children.ru_utime + children.ru_stime
+
+    def growth(self, program, n=3000):
+        """Time for four times as many loop iterations, over the time for n: 4 when linear, 16 when quadratic.
+
+        Only the processor time counts, as other programs on the machine lengthen the rest.
+        The start of the Rust engine is part of it, so that n must not be small."""
         times = []
         for size in (n, 4 * n):
             best = INF
             for _ in range(3):
-                started = time.perf_counter()
+                started = self.used()
                 run_gams(program.format(n=size))
-                best = min(best, time.perf_counter() - started)
+                best = min(best, self.used() - started)
             times.append(best)
         return times[1] / times[0]
 
@@ -1225,6 +1281,11 @@ class Speed(unittest.TestCase):
         self.assertLess(self.growth(
             "Set t /t1*t{n}/; Alias (t,tt); Parameter x(t,t), y(t);\n"
             "loop(t, x(t,t) = 1; y(t) = sum(tt$x(tt,t), 1); x(t,t)$y(t) = 2;);"), 10.0)
+
+    def test_growth_shows_a_quadratic_loop(self):  # or the tests beside it would say nothing
+        self.assertGreater(self.growth(
+            "Set t /t1*t{n}/; Alias (t,tt); Parameter y(t);\n"
+            "loop(t, y(t) = sum(tt$(ord(tt) > 0), 1););", 1000 if RUST else 300), 8.0)
 
     def test_growing_a_set_one_element_at_a_time(self):
         self.assertLess(self.growth("Set t /t1*t{n}/, d(t); loop(t, d(t) = yes;);"), 10.0)

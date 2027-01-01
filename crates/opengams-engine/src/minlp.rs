@@ -10,9 +10,10 @@ mod point;
 
 use crate::algebra::Step;
 use crate::ast::Solve;
+use crate::clock::Instant;
 use crate::error::{Diagnostic, Result, decided};
-use crate::generate::Problem;
 use crate::generate::residual::ulp;
+use crate::generate::{Column, Problem};
 use crate::proof::form::Form;
 use crate::results::Solution;
 use crate::tape::Program;
@@ -22,12 +23,13 @@ use point::{Incumbent, Local, Trial};
 use std::cmp::Ordering;
 use std::collections::{BTreeMap, BinaryHeap};
 use std::rc::Rc;
-use std::time::Instant;
 
 const INF: f64 = f64::INFINITY;
 const TOL: f64 = 1e-6;
 /// The accuracy of a nonlinear optimum. A smaller gap is not worth closing.
 const RESOLUTION: f64 = 1e-7;
+const NO_BOUND: &str = "A feasible point, but neither a local optimum nor a bound of the objective \
+     was found. The model may be unbounded. Give the variables bounds";
 
 struct Definition {
     row: usize,
@@ -114,7 +116,7 @@ struct Search<'a> {
     best: Option<Incumbent>,
     floor: f64,
     width: f64,
-    unresolved: Option<Local>,
+    unresolved: bool,
     heuristic: bool,
 }
 
@@ -156,12 +158,6 @@ pub(crate) fn solve(p: &Problem, stmt: &Solve) -> Result<Solution> {
         return Err(Diagnostic::missing(
             stmt.line,
             "MINLP verification needs system MPFR",
-        ));
-    }
-    if !opengams_native::nonlinear::available() {
-        return Err(Diagnostic::missing(
-            stmt.line,
-            "MINLP relaxations need IPOPT",
         ));
     }
     let graph = crate::nonlinear::compile(
@@ -219,7 +215,7 @@ pub(crate) fn solve(p: &Problem, stmt: &Solve) -> Result<Solution> {
         best: None,
         floor: INF,
         width: INF,
-        unresolved: None,
+        unresolved: false,
         heuristic: false,
     }
     .run()
@@ -294,7 +290,17 @@ impl Search<'_> {
             };
             bounds[0].restrict(cutoff, self.p.cols[0].integer)?;
         }
-        for _ in 0..if self.nodes == 1 { 20 } else { 5 } {
+        self.narrow(bounds, TOL, if self.nodes == 1 { 20 } else { 5 })
+    }
+
+    /// Keep the points of the box that satisfy each row within the tolerance.
+    fn narrow(
+        &self,
+        bounds: &mut [Span],
+        tolerance: f64,
+        rounds: usize,
+    ) -> std::result::Result<(), Empty> {
+        for _ in 0..rounds {
             let mut changed = false;
             for (r, form) in self.p.rows.iter().zip(&self.forms) {
                 let Some(form) = form else { continue };
@@ -302,8 +308,8 @@ impl Search<'_> {
                     return Ok(());
                 }
                 let target = Span {
-                    lo: if r.sense == "l" { -INF } else { -TOL },
-                    hi: if r.sense == "g" { INF } else { TOL },
+                    lo: if r.sense == "l" { -INF } else { -tolerance },
+                    hi: if r.sense == "g" { INF } else { tolerance },
                 };
                 changed |= form.require(target, &self.p.cols, bounds)?;
             }
@@ -339,6 +345,18 @@ impl Search<'_> {
     fn bound(&self, bounds: &[Span]) -> f64 {
         let z = self.objective(bounds);
         if self.sign > 0. { z.lo } else { -z.hi }
+    }
+
+    /// A bound for the points that satisfy the rows without the tolerance
+    /// that the box includes. That tolerance alone can be worth more than
+    /// the gap which the user allows.
+    fn exact_bound(&self, bounds: &[Span]) -> f64 {
+        let mut exact = bounds.to_vec();
+        // Perhaps only the tolerance leaves a point. Then this says nothing.
+        if self.narrow(&mut exact, 0., 5).is_err() {
+            return -INF;
+        }
+        self.bound(&exact)
     }
 
     fn rounded(&mut self, bounds: &[Span], x: &[f64]) -> Result<bool> {
@@ -435,7 +453,7 @@ impl Search<'_> {
                 // node limit, with the bound of the boxes left out.
                 self.nodlim = self.nodes;
                 self.floor = self.floor.min(bound);
-                self.unresolved = Some(Local::Unknown);
+                self.unresolved = true;
                 return Ok(());
             }
             self.order += 1;
@@ -543,15 +561,9 @@ impl Search<'_> {
                     .best
                     .as_ref()
                     .is_none_or(|best| bound < best.value - TOL * self.scale());
-                if self.best.is_none() {
-                    let all_failed =
-                        local == Local::Infeasible && self.unresolved != Some(Local::Unknown);
-                    self.unresolved = Some(if all_failed {
-                        Local::Infeasible
-                    } else {
-                        Local::Unknown
-                    });
-                }
+                // No point here, also where the solver calls the box infeasible:
+                // it only found none near its start.
+                self.unresolved |= self.best.is_none();
             }
             return Ok(());
         }
@@ -606,7 +618,7 @@ impl Search<'_> {
             if decided(self.process(node))?.is_none() {
                 // This box stays open, with the bound of its parent.
                 self.floor = self.floor.min(bound);
-                self.unresolved = Some(Local::Unknown);
+                self.unresolved = true;
             }
             // Until the first incumbent, descend into the most recently
             // pushed child. Then search all open boxes by best bound.
@@ -626,11 +638,14 @@ impl Search<'_> {
         } else {
             None
         };
+        // The search may have run off along an unbounded direction.
+        let far = |(v, &a): (&Column, &f64)| a > 1e9 && v.up == INF || a < -1e9 && v.lo == -INF;
         let mut out = Solution {
             solver: "minlp".into(),
             nodes: self.nodes,
             iterations: self.iterations,
             solve_status: 1,
+            node_limit: limit == Some(3) && self.remaining() > 0.,
             ..Solution::default()
         };
         if self.best.is_some() {
@@ -658,6 +673,13 @@ impl Search<'_> {
             } else if let Some(interrupt) = limit {
                 out.model_status = 8;
                 out.solve_status = interrupt;
+            } else if !floor.is_finite()
+                && best.point.local != Local::Minimum
+                && self.p.cols.iter().zip(&best.point.x).skip(1).any(far)
+            {
+                out.model_status = 7;
+                out.solve_status = 4;
+                out.message = NO_BOUND.into();
             } else if !self.integers.is_empty() {
                 out.model_status = 8;
             } else if best.point.local == Local::Minimum {
@@ -676,24 +698,21 @@ impl Search<'_> {
                 out.gap = gap.is_finite().then_some(gap / best.value.abs().max(1.));
             }
         } else if let Some(interrupt) = limit
-            && (open || self.unresolved.is_some())
+            && (open || self.unresolved)
         {
             out.model_status = 14;
             out.solve_status = interrupt;
         } else {
-            match self.unresolved {
-                None if !open => out.model_status = if self.integers.is_empty() { 4 } else { 10 },
-                Some(Local::Infeasible) if !open => out.model_status = 5,
-                _ => {
-                    out.model_status = 7;
-                    out.solve_status = 4;
-                }
+            // Only empty boxes show that there is no solution.
+            out.model_status = if self.integers.is_empty() { 4 } else { 10 };
+            if open || self.unresolved {
+                out.model_status = 7;
+                out.solve_status = 4;
             }
         }
         // Bounds and empty boxes are proved exactly on the rows as written.
-        // Only an infeasible local solution rests on the compiled rows.
-        if matches!(out.model_status, 1 | 2 | 4 | 5 | 8 | 10)
-            && self.confirmed(&out.primal, out.model_status != 5) != Some(true)
+        if matches!(out.model_status, 1 | 2 | 4 | 8 | 10)
+            && self.confirmed(&out.primal) != Some(true)
         {
             out.model_status = 7;
             out.solve_status = 4;

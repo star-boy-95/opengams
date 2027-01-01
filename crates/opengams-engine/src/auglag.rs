@@ -2,6 +2,7 @@
 //! models. The inner solver works only with box constraints.
 mod box_search;
 mod confirm;
+mod contradiction;
 mod curvature;
 mod descent;
 mod escape;
@@ -21,6 +22,7 @@ mod verify;
 
 use crate::arithmetic::compensated as sum;
 use crate::ast::Solve;
+use crate::clock::Instant;
 use crate::error::{Diagnostic, Result, decided};
 use crate::generate::Column;
 use crate::generate::{Problem, Row};
@@ -31,16 +33,23 @@ use objective::Objective;
 pub(crate) use offsets::Offsets;
 pub(crate) use refine::escape_plateau;
 use stationarity::Movement;
-use std::time::Instant;
+pub(crate) use stationarity::least_squares;
 use units::{Coordinates, Point};
 pub(crate) use units::{ObjectiveScale, ObjectiveUnits, Sizes, change_units, large_units};
 
-struct Clock {
+pub(crate) struct Clock {
     started: Instant,
     seconds: f64,
 }
 
 impl Clock {
+    pub(crate) fn new(seconds: f64) -> Self {
+        Self {
+            started: Instant::now(),
+            seconds,
+        }
+    }
+
     fn expired(&self) -> bool {
         self.started.elapsed().as_secs_f64() >= self.seconds
     }
@@ -420,7 +429,9 @@ fn empty(model_status: u8, solve_status: u8, iterations: i32) -> Solution {
 }
 
 impl Model<'_> {
-    fn finish(&self, out: Outcome, clock: &Clock, line: usize) -> Result<Solution> {
+    /// An unproven miss stays open. `goes_on` marks it as a point from which
+    /// this solver searches on. IPOPT would take that for a feasible one.
+    fn finish(&self, out: Outcome, clock: &Clock, line: usize, goes_on: bool) -> Result<Solution> {
         let failed = || empty(12, 5, out.iterations);
         if out.interrupt == Some(Stop::Undefined) {
             return Ok(failed());
@@ -503,7 +514,11 @@ impl Model<'_> {
         } else if movement.is_none() {
             stopped(4)
         } else if !evidence.feasible {
-            (5, 1)
+            if !evidence.agrees || self.contradict(x, &rows, clock) == Some(true) {
+                (5, 1)
+            } else {
+                (if goes_on { 7 } else { 6 }, 4)
+            }
         } else if out.inner != Stop::Converged && !(out.inner == Stop::Stalled && out.norm <= 1e-5)
         {
             (7, 1)
@@ -562,7 +577,9 @@ pub(crate) fn refined(p: &Problem, s: &Solve, first: Solution, seconds: f64) -> 
     if m.obj.row.is_none() {
         return first;
     }
+    let unchecked = first.unchecked.filter(|_| first.model_status == 2);
     let mut out = m.refine(first.clone(), &clock, limit, s).unwrap_or(first);
+    out.unchecked = unchecked;
     if out.model_status == 2 && m.improving_direction(&out, &clock) {
         out.model_status = 7;
         out.solve_status = 4;
@@ -590,6 +607,25 @@ impl Model<'_> {
 
 pub(crate) fn supported(p: &Problem, x: &[f64]) -> bool {
     x.len() == p.cols.len() && verify::supports(p, x)
+}
+
+/// A better point than a feasible one that is not confirmed, if a short
+/// search beside it finds one. Such a point is a start and no solution.
+pub(crate) fn beside(p: &Problem, s: &Solve, at: &Solution, seconds: f64) -> Option<Vec<f64>> {
+    let clock = Clock {
+        started: Instant::now(),
+        seconds,
+    };
+    (at.primal.len() == p.cols.len()
+        && at.duals.len() == p.rows.len()
+        && proof::quadratic::supports(p, at))
+    .then(|| Model::new(p, s.maximize).escape(at, &clock))
+    .flatten()
+}
+
+/// Whether a point is feasible and better than another one.
+pub(crate) fn beats(p: &Problem, s: &Solve, new: &[f64], old: &[f64]) -> bool {
+    supported(p, new) && Model::new(p, s.maximize).improves(old, new, TOL) == Some(true)
 }
 
 pub(crate) fn solve(p: &Problem, s: &Solve) -> Result<Solution> {
@@ -641,7 +677,7 @@ fn solve_inner(p: &Problem, s: &Solve, refine: bool) -> Result<Solution> {
     let Some(out) = model.run(&clock, limit) else {
         return Ok(empty(12, 5, 0));
     };
-    let first = model.finish(out, &clock, s.line)?;
+    let first = model.finish(out, &clock, s.line, refine)?;
     let mut solution = if refine {
         match decided(model.refine(first.clone(), &clock, limit, s))? {
             Some(refined) => refined,

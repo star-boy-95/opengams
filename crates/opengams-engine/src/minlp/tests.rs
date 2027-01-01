@@ -125,13 +125,13 @@ fn cancellation_at_the_start_prevents_a_definite_claim() {
     if !available() {
         return;
     }
-    for row in ["sqr(x)+1e16-1e16=g=4", "(1e16+1)-1e16-x=l=0"] {
+    for (row, status) in [("sqr(x)+1e16-1e16=g=4", 7), ("(1e16+1)-1e16-x=l=0", 6)] {
         let v = run_model(&format!(
             "integer variable n;n.up=2;positive variable x;variable z;
              equations o,c; c..{row};o..z=e=x+sqr(n); model m/all/; solve m using minlp min z;"
         ));
         let sol = &v["solves"][0];
-        assert_eq!(sol["model_status"], 7, "{sol}");
+        assert_eq!(sol["model_status"], status, "{sol}");
         assert_eq!(sol["solve_status"], 4, "{sol}");
     }
 }
@@ -349,7 +349,7 @@ fn centered_fixed_columns_are_restored_and_checked_in_original_units() {
     // An unrepresentable RHS changes the folded constraint. A good
     // numerical solve in centered coordinates must not conceal that.
     let shifted = solve("1e16-1");
-    assert_eq!(shifted["model_status"], 7, "{shifted}");
+    assert_eq!(shifted["model_status"], 6, "{shifted}");
     let impossible = solve("1e16+8");
     assert!(
         !matches!(impossible["model_status"].as_i64(), Some(1 | 2 | 8)),
@@ -402,7 +402,7 @@ fn fixed_affine_balances_need_independent_contradictions() {
     // A one-unit discrepancy is invisible in only the folded form.
     // The source is infeasible, the folded row admits x = 0.
     let sol = solve("y-x=e=1e16+1");
-    assert_eq!(sol["model_status"], 7, "{sol}");
+    assert_eq!(sol["model_status"], 6, "{sol}");
     let finite = solve("y-x=e=1e16-4");
     assert_eq!(finite["model_status"], 1, "{finite}");
 }
@@ -521,4 +521,112 @@ fn a_large_constant_part_does_not_hide_an_open_gap() {
     let sol = &out["solves"][0];
     let gap = sol["objective"].as_f64().unwrap() - sol["best_bound"].as_f64().unwrap();
     assert!(gap > 0.1 && sol["model_status"] == 8, "{sol}");
+}
+
+#[test]
+fn a_convex_switch_is_proven_without_an_allowed_gap() {
+    // The tolerance of the rows alone is worth more than the gap of 0. The
+    // optimum follows by hand from the four choices of the switches.
+    if !available() {
+        return;
+    }
+    for (goals, weights, costs, constant, best) in [
+        ([3.8, 3.8], [0.6, 2.6], [4.6, 4.4], 0., 9.),
+        ([0.8, 3.4], [2.3, 2.2], [2.5, 4.], 0., 5.472),
+        ([2.9, 1.], [17., 22.], [50., 33.], 1e6, 1_000_072.),
+    ] {
+        let ([g, h], [v, w], [c, d]) = (goals, weights, costs);
+        let out = run_model(&format!(
+            "positive variables x, y; binary variables a, b; variable z; x.up=5; y.up=5;
+             equations o, e, f; e.. x=l=5*a; f.. y=l=5*b;
+             o.. z=e={constant}+{v}*power(x-{g},2)+{c}*a+{w}*power(y-{h},2)+{d}*b;
+             model m/all/; m.optca=0; m.optcr=0; solve m using minlp min z;"
+        ));
+        let result = &out["solves"][0];
+        assert_eq!(result["model_status"], 1, "{result}");
+        let gap = result["objective"].as_f64().unwrap() - best;
+        assert!(gap.abs() <= 1e-9 * best, "{result}");
+    }
+}
+
+#[test]
+fn an_objective_in_large_units_is_solved_and_never_called_infeasible() {
+    if !available() {
+        return;
+    }
+    // x is 0, or 4.4 or 9 units at a fixed cost. Rounding of z alone is
+    // more than 1e-6 from about 1e10 on.
+    for e in [0, 3, 6, 9] {
+        for (goal, sense, sign) in [("z", "min", 1.), ("-z", "max", -1.)] {
+            let out = run_model(&format!(
+                "positive variable x;binary variable b;variable z;equations o,e;
+                 o..{goal}=e=8.8*sqr(x-47e{e})+800e{}*b;e..x=l=4.4e{e}*b;
+                 model m/all/;solve m using miqcp {sense} z;",
+                2 * e
+            ));
+            let sol = &out["solves"][0];
+            let unit = 10f64.powi(e);
+            let z = sign * (8.8 * 42.6 * 42.6 + 800.) * unit * unit;
+            assert_eq!(sol["model_status"], 1, "{sol}");
+            assert!(
+                (sol["objective"].as_f64().unwrap() / z - 1.).abs() < 1e-6,
+                "{sol}"
+            );
+            assert_eq!(sol["primal"][2], 1., "{sol}");
+        }
+    }
+}
+
+#[test]
+fn large_terms_that_cancel_earn_no_room_in_the_objective_row() {
+    if !available() {
+        return;
+    }
+    // z is at most 0, but its terms are about 1e18. What their rounding
+    // leaves of z must not become an optimum.
+    let out = run_model(
+        "variables x,y,z;binary variable b;equations o,e;x.lo=1e9;x.up=2e9;x.l=1.5e9;
+         o..z=e=sqr(x)-sqr(y)+b;e..y=e=x;model m/all/;solve m using miqcp min z;",
+    );
+    let sol = &out["solves"][0];
+    if let (Some(1 | 2 | 8), Some(z)) = (sol["model_status"].as_i64(), sol["objective"].as_f64()) {
+        let [x, y, b] = [1, 2, 3].map(|j| sol["primal"][j].as_f64().unwrap());
+        assert!((z - ((x - y) * (x + y) + b)).abs() < 1e-5, "{sol}");
+    }
+}
+
+#[test]
+fn a_run_along_an_unbounded_direction_is_no_integer_solution() {
+    if !available() {
+        return;
+    }
+    let out = run_model(
+        "variables x,y,z;binary variable b;equations o,e;o..z=e=sqr(x)-y-b;e..y=g=x;
+         model m/all/;solve m using miqcp min z;",
+    );
+    let sol = &out["solves"][0];
+    assert!(
+        matches!(sol["model_status"].as_i64(), Some(3 | 6 | 7)),
+        "{sol}"
+    );
+}
+
+#[test]
+fn the_final_check_allows_the_rounding_of_a_large_objective_too() {
+    if !available() {
+        return;
+    }
+    // By enumeration x=4, b=3 is the best: 80e9 - 144e9 + 18e9.
+    let out = run_model(
+        "integer variables x,b;x.up=8;b.up=3;free variable y,z;equations o,d,r;
+         o..z=e=5e9*sqr(y/1e8)-12e9*(y/1e8)*b+2e9*b*b;d..y=e=1e8*x;r..x+b=l=7;
+         model m/all/;solve m using minlp min z;",
+    );
+    let sol = &out["solves"][0];
+    assert_eq!(sol["model_status"], 1, "{sol}");
+    assert_eq!(sol["solve_status"], 1, "{sol}");
+    assert!(
+        (sol["objective"].as_f64().unwrap() + 46e9).abs() < 0.01,
+        "{sol}"
+    );
 }

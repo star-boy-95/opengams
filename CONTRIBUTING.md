@@ -23,6 +23,8 @@ python3 -m unittest discover -s tests -v
 
 Tests requiring external MANAGE-WB fixtures (`OPENGAMS_MANAGE_KIT_DIR`, `OPENGAMS_MANAGE_WB_DIR`) skip cleanly when those environment variables are unset.
 
+The tests run in the engine that OpenGAMS would choose, which is Rust if `opengams-fast` is installed. Run them in both: once as above and once with `OPENGAMS_BACKEND=python`. Some tests look inside the Python engine and fail with Rust; `tests/python_engine.txt` lists them, each with its reason. A test that checks what a user can see must pass in both engines and does not belong in that list.
+
 The tests also run the documentation: `tests/test_doc_examples.py` checks links and commands on all pages and runs the examples of the README, Getting Started and Tutorial 1; `tests/test_tutorials.py` runs the code of all tutorials. In a page that is run, put output that the reader should see into a `text` block after the example.
 
 ## Branching & Pull Request Workflow
@@ -65,4 +67,5 @@ Any solver, AD, exporter, or runtime change must uphold:
 - **Explicit errors on unsupported constructs**: Reject unsupported model classes, directives, functions, options, or out-of-domain indices explicitly rather than silently dropping or approximating them.
 - **Safe execution defaults**: Never bypass `--allow-exec` or Studio's `allow_file_io=False` / CSRF / `Host` / `Origin` checks.
 - **Clean-room policy**: Implement strictly from public GAMS documentation and open-source specifications (such as `GAMS-dev/gdx`); never commit proprietary GAMS or GTAP fixture data.
+- **Checks of solutions**: Before you merge a change to what counts as a solution (tolerances, slopes, bounds, dropped variables, a new proof), run the `cge` group of the [comparison harness](crates/STATUS.md#harness) in both engines. A maintainer with access also runs the four programs of MANAGE for Ghana in both engines. No model may lose a right verdict, and no new point may be confirmed away from the known solution. Say in the pull request what you ran. The unit tests alone have missed a change that rejected solved models of both kinds.
 - **Randomized & round-trip verification**: Include deterministic regression tests and randomized checks where applicable.

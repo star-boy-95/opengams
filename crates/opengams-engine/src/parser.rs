@@ -11,6 +11,7 @@ mod put;
 mod table;
 use crate::arithmetic::{self, Op};
 use crate::ast::*;
+use crate::context::Context;
 use crate::error::{Diagnostic, Result, quoted};
 use crate::lexer::{Kind, Token, lex};
 use crate::source::Mode;
@@ -18,7 +19,7 @@ use crate::source::Source;
 use std::collections::BTreeMap;
 
 const STATEMENTS: &str = "set sets alias scalar scalars parameter parameters table variable variables free positive nonnegative negative nonpositive binary integer sos1 sos2 semicont semiint equation equations model models solve display option options loop if while for abort execute_unload execute_load execute_loaddc execute_loadpoint execute_loadhandle execute singleton acronym acronyms file files repeat break continue put puttl puttitle puthd putheader putclose putpage putclear putfmcl put_utility put_utilities embeddedcode";
-const FUNCTIONS: &str = "sum prod smin smax ncpvupow ncpvusin sigmoid exp log log10 log2 sqrt abs sqr power sin cos tan arcsin arccos arctan min max round floor ceil trunc mod sign ord card sameas diag ifthen mapval uniform uniformint normal randtriangle centropy entropy edist errorf frac fact div div0 sinh cosh tanh signpower vcpower rpower cvpower poly arctan2 gamma loggamma binomial slexp sqexp sllog10 sqlog10 slrec sqrec gyear gmonth gday ghour gminute gsecond bool_and bool_or bool_not bool_xor bool_imp bool_eqv jobstatus jobkill jobterminate sleep handlecollect handledelete handlestatus handlesubmit readycollect rel_eq rel_ne rel_gt rel_ge rel_lt rel_le";
+const FUNCTIONS: &str = "sum prod smin smax ncpvupow ncpvusin sigmoid exp log log10 log2 sqrt abs sqr power sin cos tan arcsin arccos arctan min max round floor ceil trunc mod sign ord card sameas diag ifthen mapval uniform uniformint normal randtriangle centropy entropy edist errorf frac fact div div0 sinh cosh tanh signpower vcpower rpower cvpower poly arctan2 gamma loggamma binomial slexp sqexp sllog10 sqlog10 slrec sqrec gyear gmonth gday ghour gminute gsecond gmillisec gleap gdow jdate jtime beta logbeta betareg gammareg logit bool_and bool_or bool_not bool_xor bool_imp bool_eqv jobstatus jobkill jobterminate sleep handlecollect handledelete handlestatus handlesubmit readycollect rel_eq rel_ne rel_gt rel_ge rel_lt rel_le";
 const NULLARY: &str = "timeelapsed timeexec timecomp timestart timeclose execerror errorlevel heapsize heapfree heaplimit jnow jstart execseed gamsrelease gamsversion jobhandle";
 
 const DECLARATIONS: &str = "set sets alias scalar scalars parameter parameters table variable variables free positive nonnegative negative nonpositive binary integer sos1 sos2 semicont semiint equation equations model models singleton acronym acronyms file files";
@@ -32,7 +33,16 @@ fn reserved(name: &str) -> bool {
 }
 
 pub fn parse(source: &Source) -> Result<Program> {
-    parse_program(source, false)
+    parse_after(source, None)
+}
+
+/// Parse a program that starts from the state of earlier ones.
+pub(crate) fn parse_after(source: &Source, context: Option<&Context>) -> Result<Program> {
+    let mut program = parse_program(source, false)?;
+    if let Some(context) = context {
+        program.start_from(context)?;
+    }
+    Ok(program)
 }
 
 /// During preprocessing a condition can occur inside an open execution
@@ -53,7 +63,11 @@ fn parse_program(source: &Source, partial: bool) -> Result<Program> {
         next_batch: 0,
         statement: 0,
         trial: false,
-        program: Program::default(),
+        program: Program {
+            labels: source.labels.clone(),
+            acronyms: source.acronyms.clone(),
+            ..Program::default()
+        },
     };
     // The line-oriented declaration scanner can still be in a declaration
     // after the parser has started a new statement. Keep any extra spellings
@@ -230,7 +244,19 @@ impl Parser<'_> {
         ))
     }
     fn keyword(&self) -> bool {
-        self.peek().kind == Kind::Name && listed(STATEMENTS, &self.peek().text)
+        let word = self.peek();
+        // The last three may be names of the program. With a text they are
+        // names only after a comma or with data. The two for GDX files have
+        // a comma after the name of the file.
+        word.kind == Kind::Name
+            && (listed(STATEMENTS, &word.text)
+                || !self.prev().is(",")
+                    && listed("executetool execute_unloaddi execute_unloadidx", &word.text)
+                    && matches!(&self.tokens[self.pos + 1..], [next, after, ..]
+                        if next.kind == Kind::Text
+                            && !after.is("/")
+                            && !(after.is(",") && word.is("executetool"))
+                            || next.is(".") && after.is("checkerrorlevel")))
     }
     /// Refuse a complete assignment or equation definition where a list
     /// goes on: it would be lost. In a list of declarations, a name with its
@@ -278,8 +304,13 @@ impl Parser<'_> {
                     Expr::Binary(Op::Add | Op::Sub | Op::Lag | Op::Lead, base, _) => base,
                     _ => id,
                 };
-                matches!(&exprs[base].expr, Expr::Ref(r) if !self.program.names.contains_key(&r.name))
+                matches!(&exprs[base].expr, Expr::Ref(r) if !self.symbol(&r.name))
             })
+    }
+
+    /// Whether this program or an earlier one declares the name.
+    fn symbol(&self, name: &str) -> bool {
+        self.program.names.contains_key(name) || self.source.earlier.contains(name)
     }
 
     fn declare_name(&mut self) -> Result<String> {
@@ -442,11 +473,22 @@ impl Parser<'_> {
                     )));
                 }
                 if matches!(kind, "sos1" | "sos2" | "semicont" | "semiint") {
+                    let instead = match kind {
+                        "sos1" => {
+                            "Use one binary variable b(i) for each x(i), with x(i) =l= x.up(i)*b(i) and sum(i, b(i)) =l= 1"
+                        }
+                        "sos2" => {
+                            "Use one binary variable for each pair of neighbours, of which at most one is 1, and let x(i) be positive only if a pair with i is chosen"
+                        }
+                        _ => {
+                            "Use a binary variable b with x =l= up*b and x =g= lo*b, where lo and up are the limits of x when it is not 0"
+                        }
+                    };
                     return Err(Diagnostic::new(
                         "NotSupportedError",
                         line,
                         0,
-                        format!("{} variables are not supported", prefix.text),
+                        format!("{} variables are not supported. {instead}", prefix.text),
                     ));
                 }
                 self.declarations(SymbolKind::Var, subtype)
@@ -505,6 +547,13 @@ impl Parser<'_> {
                     wait,
                 })
             }
+            "execute_unloaddi" | "execute_unloadidx" if self.keyword() => Err(Diagnostic::gap(
+                line,
+                format!(
+                    "{}. Use execute_unload, and list the sets of the domains too",
+                    token.text
+                ),
+            )),
             "execute_load" | "execute_unload" | "execute_loaddc" | "execute_loadpoint"
             | "execute_loadhandle" => self.exchange(),
             "display" => {
@@ -882,7 +931,9 @@ impl Parser<'_> {
             } else {
                 x
             }
-        } else if self.take("not") {
+        } else if min <= 3 && self.take("not") {
+            // An operand of a comparison or of arithmetic takes "not"
+            // only in parentheses. Without them it is a name there.
             let x = self.expr(3, depth + 1)?;
             self.program.exprs.add(line, Expr::Not(x))?
         } else {
@@ -1050,16 +1101,13 @@ impl Parser<'_> {
                 }
                 Expr::Number(value)
             }
-            Kind::Number => Expr::Number(arithmetic::literal(
-                &token.text,
-                line,
-                self.source.modes(line),
-                false,
-            )?),
+            Kind::Number => {
+                Expr::Number(arithmetic::constant(&token.text, line, self.source, false)?)
+            }
             Kind::Text => Expr::Text(token.text),
             Kind::Name => {
                 let name = token.text.to_ascii_lowercase();
-                let declared = self.program.names.contains_key(&name);
+                let declared = self.symbol(&name);
                 if reserved(&name) {
                     if name == "undf"
                         && self.compile_time.is_none()
@@ -1135,7 +1183,10 @@ impl Parser<'_> {
         let args = if matches!(attr.as_str(), "ts" | "tl") {
             Vec::new()
         } else {
-            self.index_arguments(depth, true)?
+            // An unknown name with parentheses reads as a function, whose
+            // arguments are no labels.
+            let symbol = !attr.is_empty() || self.symbol(&name);
+            self.index_arguments(depth, symbol)?
         };
         if attr.is_empty() && self.peek().line == self.prev().line && self.take(".") {
             attr = self.suffix()?.text.to_ascii_lowercase();
@@ -1360,6 +1411,8 @@ mod tests {
             ("s$0 = (3,1);", "expected ')' but found ','"),
             ("s$0 = s ++ 1;", ""),
             ("s$-s = 1;", "Unexpected '-' in expression"),
+            ("s = 4*not s;", "expected '=' but found ';'"),
+            ("s = 0 < not s;", "expected '=' but found ';'"),
             (
                 "s = x.\nl;",
                 "expected a name but found the end of the line",
@@ -1378,6 +1431,15 @@ mod tests {
                 assert_eq!(out["error"]["message"], message, "{text}: {out}");
             }
         }
+    }
+
+    #[test]
+    fn numbers_in_data_expressions_are_no_labels() {
+        let out = crate::run(&Job {
+            source: "set i/a/; scalar s; if(0, s = 4*(not 8.5););".into(),
+            ..Default::default()
+        });
+        assert_eq!(out["state"]["labels"], serde_json::json!(["a"]), "{out}");
     }
 
     #[test]
@@ -1622,10 +1684,9 @@ mod tests {
                 ..Default::default()
             });
             assert_eq!(v["error"]["kind"], "NotSupportedError", "{v}");
-            assert_eq!(
-                v["error"]["message"],
-                format!("{name} variables are not supported")
-            );
+            let message = v["error"]["message"].as_str().unwrap();
+            let start = format!("{name} variables are not supported. Use ");
+            assert!(message.starts_with(&start), "{message}");
         }
         let v = crate::run(&Job {
             source: "Positive x;".into(),

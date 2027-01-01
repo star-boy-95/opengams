@@ -33,7 +33,7 @@ fn bounded<'a>(p: &Problem, x: &'a [f64]) -> Option<Cow<'a, [f64]>> {
     Some(point)
 }
 
-pub(super) fn levels(p: &Problem, x: &[f64]) -> Vec<f64> {
+pub(crate) fn levels(p: &Problem, x: &[f64]) -> Vec<f64> {
     p.rows
         .iter()
         .map(|r| r.residual(x).map_or(crate::arithmetic::UNDF, |v| v + r.rhs))

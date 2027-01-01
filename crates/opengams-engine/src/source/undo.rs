@@ -289,6 +289,7 @@ impl Change {
 impl Undo {
     /// The only way in which the engine writes a file of the user.
     pub(crate) fn write(&self, path: &Path, bytes: &[u8], mode: Mode) -> Result<()> {
+        let _writing = super::files::Writing::start();
         let kept = match &mut *self.0.borrow_mut() {
             Some(log) => log.keep(path, mode),
             None => None,
@@ -328,6 +329,11 @@ impl Undo {
     /// From here on the changes stay. Whether they could be undone so far.
     pub(crate) fn finish(&self) -> bool {
         self.0.take().is_some()
+    }
+
+    /// Whether the changes so far can still be undone.
+    pub(crate) fn possible(&self) -> bool {
+        self.0.borrow().is_some()
     }
 
     /// Whether the folder is as before the job, so that it may run again.

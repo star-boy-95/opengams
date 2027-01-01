@@ -2,6 +2,7 @@
 //! model. Only collection writes symbol fields. Repeated collection
 //! restores those fields but adds no second solve record.
 mod functions;
+mod host;
 mod pool;
 mod projection;
 mod schedule;
@@ -13,6 +14,7 @@ use crate::proof::Decisions;
 use crate::results::Solution;
 use crate::runtime::Runtime;
 pub(crate) use functions::{function, in_equation, ready_operand};
+use host::Remote;
 use pool::{Pool, Work};
 use std::collections::BTreeMap;
 use std::rc::Rc;
@@ -86,6 +88,8 @@ struct Load {
 pub(crate) struct Grid {
     controlled: bool,
     pool: Option<Pool>,
+    /// In place of the pool, if the caller solves.
+    host: Option<Remote>,
     last: u64,
     jobs: BTreeMap<u64, Entry>,
     pending: Vec<Load>,
@@ -109,7 +113,21 @@ impl Grid {
         while let Some((id, answer)) = self.pool.as_ref().and_then(Pool::next) {
             self.received(id, answer)?;
         }
+        self.ask(Some(0.))
+    }
+
+    fn ask(&mut self, seconds: Option<f64>) -> Result<()> {
+        if let Some(host) = &mut self.host {
+            for (id, answer) in host.answers(seconds)? {
+                self.received(id, answer)?;
+            }
+        }
         Ok(())
+    }
+
+    /// How many solves can be at work in the background.
+    pub(crate) fn workers(&self) -> usize {
+        self.pool.as_ref().map_or(0, |p| p.limit)
     }
 
     fn stop(&mut self, cancel: bool) -> Result<()> {
@@ -119,7 +137,32 @@ impl Grid {
                 self.received(id, answer)?;
             }
         }
+        if cancel {
+            self.ask(None)?;
+        }
         Ok(())
+    }
+
+    /// The host has started it already.
+    fn started(&mut self, task: Task, link: u8, caller: Rc<dyn crate::host::Host>) -> u64 {
+        self.last += 1;
+        let model = task.s.name.clone();
+        self.host
+            .get_or_insert_with(|| Remote::new(caller))
+            .started(self.last, task);
+        self.jobs.insert(
+            self.last,
+            Entry {
+                model,
+                link,
+                deleted: Arc::default(),
+                answer: None,
+                hidden: self.controlled,
+                collected: false,
+                reported: false,
+            },
+        );
+        self.last
     }
 
     fn start(&mut self, task: Task, link: u8, limit: usize) -> Result<u64> {
@@ -213,6 +256,10 @@ impl Grid {
             if left <= 0. {
                 return Ok(false);
             }
+            if self.host.is_some() {
+                self.ask(Some(left.min(60.)))?;
+                continue;
+            }
             let pool = self
                 .pool
                 .as_ref()
@@ -248,19 +295,22 @@ impl Grid {
         Ok(1.)
     }
 
-    fn delete(&mut self, handle: f64) -> f64 {
+    fn delete(&mut self, handle: f64) -> Result<f64> {
         if !functions::valid(handle) {
             self.messages.push(format!(
                 "*** handleDelete({}): not a handle",
                 functions::g(handle)
             ));
-            return 1.;
+            return Ok(1.);
         }
         let Some(job) = self.jobs.remove(&(handle as u64)) else {
-            return 2.;
+            return Ok(2.);
         };
         job.deleted.store(true, Ordering::Release);
-        0.
+        if let Some(host) = &mut self.host {
+            host.forget(handle as u64)?;
+        }
+        Ok(0.)
     }
 
     fn resubmit(&mut self, handle: f64) -> Result<f64> {
@@ -270,13 +320,18 @@ impl Grid {
         } else if let Some(entry) = self.jobs.get_mut(&id) {
             if !entry.hidden
                 && let Some(answer) = &entry.answer
-                && let Some(pool) = &mut self.pool
+                && (self.pool.is_some() || self.host.is_some())
             {
-                pool.submit(Work {
-                    id,
-                    task: answer.task.clone(),
-                    deleted: entry.deleted.clone(),
-                })?;
+                let task = answer.task.clone();
+                if let Some(host) = &mut self.host {
+                    host.again(id, task)?;
+                } else if let Some(pool) = &mut self.pool {
+                    pool.submit(Work {
+                        id,
+                        task,
+                        deleted: entry.deleted.clone(),
+                    })?;
+                }
                 entry.answer = None;
                 entry.hidden = self.controlled;
                 entry.reported = false;
@@ -302,7 +357,14 @@ impl Runtime<'_> {
         let limit = workers.min(128) as usize;
         let s = task.s.clone();
         let sequence = task.sequence;
-        let id = self.grid.get_mut().start(task, link, limit)?;
+        let caller = self.options.caller.clone();
+        let id = if let Some(caller) = caller.filter(|_| self.options.callbacks.solve) {
+            let id = self.grid.get_mut().last + 1;
+            self.ask_background(&s, &task.p, task.solver.requested(), id, limit)?;
+            self.grid.get_mut().started(task, link, caller)
+        } else {
+            self.grid.get_mut().start(task, link, limit)?
+        };
         self.submitted(&s, id as f64, sequence)?;
         if matches!(link, 4 | 7) {
             let mut grid = self.grid.borrow_mut();
@@ -331,7 +393,7 @@ impl Runtime<'_> {
         if !stmt.filename.is_empty() || !item.source.eq_ignore_ascii_case(&name) {
             return Err(invalid());
         }
-        if self.options.check_only {
+        if self.check_only {
             return Ok(());
         }
         let handle = model.results.get("handle").copied().unwrap_or_default();
@@ -372,7 +434,7 @@ impl Runtime<'_> {
 
     pub(crate) fn flush_grid(&mut self) -> Result<()> {
         let grid = self.grid.get_mut();
-        self.log.append(&mut grid.messages);
+        self.log.extend(grid.messages.drain(..));
         for load in std::mem::take(&mut grid.pending) {
             let a = load.answer;
             let result = a.result.as_ref().map_err(Clone::clone)?;

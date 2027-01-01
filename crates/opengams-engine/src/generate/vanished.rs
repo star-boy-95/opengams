@@ -95,7 +95,7 @@ impl Builder<'_> {
         sense: &str,
         line: usize,
         name: &str,
-    ) -> Result<()> {
+    ) -> Result<f64> {
         if !ops.iter().any(|op| matches!(op, Step::Absent(_))) {
             return self
                 .constants

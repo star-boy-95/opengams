@@ -4,6 +4,23 @@
 use super::{Candidate, Face, Primal, Result, System, geometry::add_to};
 use opengams_native::dense;
 
+/// Newton steps back to the equations.
+const STEPS: usize = 8;
+/// Beside a root of an equation such as `sqr(x-y) =e= 0` each step only
+/// halves the distance. More steps are worth it as long as they do so.
+const HALVINGS: usize = 40;
+
+/// How to go back to the equations.
+#[derive(Clone, Copy, PartialEq)]
+pub(super) enum Care {
+    Ordinary,
+    /// Rows that are repeated in other words are parallel up to rounding.
+    /// What little remains between them would push the point along the very
+    /// direction that is tried. So correct only within the rank that also
+    /// defines the tangent directions, and take more steps.
+    Parallel,
+}
+
 pub(super) struct Path<'a> {
     pub active: &'a [bool],
     pub pinned: &'a [bool],
@@ -40,10 +57,17 @@ impl System {
         path: &Path<'_>,
         objective: Option<(usize, usize, f64)>,
         c: &Candidate,
+        care: Care,
     ) -> Result<Option<Vec<f64>>> {
         self.clip(&mut x);
         let n = x.len();
-        for _ in 0..8 {
+        let eps = f64::EPSILON * n.max(face.active.len()) as f64;
+        let mut last = f64::INFINITY;
+        for round in 0..if care == Care::Parallel {
+            HALVINGS
+        } else {
+            STEPS
+        } {
             self.time_left()?;
             let Ok(values) = self.residuals(&x) else {
                 return Ok(None);
@@ -132,8 +156,15 @@ impl System {
             rows.truncate(error.len());
             matrix.truncate(n * error.len());
             let old = error.iter().map(|v| v * v).sum::<f64>();
-            let mut delta =
-                dense::least_squares(matrix, error, n).map_err(|why| self.dense(why))?;
+            if round >= STEPS && old > 0.3 * last {
+                return Ok(None);
+            }
+            last = old;
+            let delta = match care {
+                Care::Ordinary => dense::least_squares(matrix, error, n),
+                Care::Parallel => dense::least_squares_within(matrix, error, n, eps.sqrt()),
+            };
+            let mut delta = delta.map_err(|why| self.dense(why))?;
             for (d, s) in delta.iter_mut().zip(&face.scale) {
                 *d *= s;
             }
@@ -169,16 +200,15 @@ mod tests {
 
     #[test]
     fn a_wide_model_keeps_its_solve_and_the_program_goes_on() {
-        if !opengams_native::precise::available()
-            || opengams_native::dense::symmetric(vec![1.], 1).is_err()
-        {
+        if !opengams_native::precise::available() || !opengams_native::nonlinear::available() {
             return;
         }
-        // More columns than the dense projection takes, but few rows.
+        // More columns than the dense projection takes, but few rows. The
+        // curvature of w vanishes, so the sparse proof does not apply.
         let result = run(&Job {
-            source: "set i/1*2100/; positive variables x(i); variable z;
+            source: "set i/1*2100/; positive variables x(i); variables w,z;
                  equations o,b,s(i); scalar after;
-                 o.. z=e=sum(i,log(x(i)+1)/ord(i)); b.. sum(i,x(i))=l=500;
+                 o.. z=e=sum(i,log(x(i)+1)/ord(i))-power(w,4); b.. sum(i,x(i))=l=500;
                  s(i)$(ord(i)<=200).. x(i)+x(i+200)=l=3;
                  model m/all/; solve m using nlp max z; after=1;"
                 .into(),
@@ -189,9 +219,7 @@ mod tests {
 
     #[test]
     fn constrained_maximum_and_curved_valley_are_escaped() {
-        if !opengams_native::precise::available()
-            || opengams_native::dense::symmetric(vec![1.], 1).is_err()
-        {
+        if !opengams_native::precise::available() || !opengams_native::nonlinear::available() {
             return;
         }
         for (body, minimum) in [

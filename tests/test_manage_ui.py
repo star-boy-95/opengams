@@ -1038,6 +1038,16 @@ class TestManageUIFunctionalFlows(unittest.TestCase):
             self.assertIn("agr", val2["issues"][0]["message"])
             self.assertEqual(len(validated_paths), 2)
 
+            data = (Path(__file__).with_name("fixtures") / "trade1900.xls").read_bytes()
+            for raw, expected in ((fake_xlsx, 400), (data, 200)):
+                st, _, resp = srv.json_request("POST", "/api/sam/validate", body={
+                    "filename": "accounts.XLS", "content_base64": base64.b64encode(raw).decode("ascii"),
+                })
+                self.assertEqual(st, expected)
+            uploaded = self.project / resp["validation"]["sam_path"]
+            self.assertEqual(uploaded.suffix, ".xls")
+            self.assertEqual(uploaded.read_bytes(), data)
+
 
 class _DOMNode:
     def __init__(self, tag: str, attrs: dict[str, str], parent: _DOMNode | None = None) -> None:
@@ -1309,13 +1319,37 @@ class TestManagePageInBrowser(unittest.TestCase):
             return 200, {}
 
         app.validate_sam = validate_or_tell  # type: ignore[method-assign]
-        with mock.patch("opengams.manage.web.STATIC_DIR", static), _RunningServer(project, app=app) as srv:
-            page = subprocess.Popen(
-                [browser, "--headless=new", "--no-sandbox", "--disable-gpu", f"--user-data-dir={tmp.name}/profile",
-                 f"http://127.0.0.1:{srv.port}/"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
-            )
+        opened = threading.Event()
+        first = app.get_initial_state
+
+        def state() -> dict[str, Any]:
+            opened.set()
+            return first()
+
+        app.get_initial_state = state  # type: ignore[method-assign]
+        # Without a desktop, Chrome waits 25 s for each of its services that does not answer before it opens the page.
+        env = {**os.environ, "DBUS_SESSION_BUS_ADDRESS": "disabled:", "DBUS_SYSTEM_BUS_ADDRESS": "disabled:"}
+        errors = Path(tmp.name, "chrome.txt")
+        with mock.patch("opengams.manage.web.STATIC_DIR", static), _RunningServer(project, app=app) as srv, open(
+            errors, "wb") as stderr:
+            def start(profile: str) -> subprocess.Popen[bytes]:
+                return subprocess.Popen(
+                    [browser, "--headless=new", "--no-sandbox", "--disable-gpu", f"--user-data-dir={tmp.name}/{profile}",
+                     f"http://127.0.0.1:{srv.port}/"], stdout=subprocess.DEVNULL, stderr=stderr, env=env,
+                )
+
+            page = start("profile")
             try:
-                seen = told.get(timeout=60)  # it comes as soon as the page is through, however long that takes
+                # The start of the browser is not the page's time. It can crash before it opens the page: one more try.
+                if not opened.wait(60):
+                    page.kill()
+                    page.wait()
+                    page = start("profile2")
+                if not opened.wait(120):
+                    self.fail("the browser did not open the page: " + errors.read_text(errors="replace")[-3000:])
+                seen = told.get(timeout=60)  # it comes as soon as the page is through
+            except queue.Empty:
+                self.fail("the page did not come to its end: " + errors.read_text(errors="replace")[-3000:])
             finally:
                 done.set()
                 page.terminate()
@@ -1370,11 +1404,11 @@ class TestStudioSandboxNotWeakened(unittest.TestCase):
                 name = func.id if isinstance(func, ast.Name) else (
                     func.attr if isinstance(func, ast.Attribute) else ""
                 )
-                if name == "GAMSRuntime":
+                if name in ("GAMSRuntime", "Runtime"):
                     runtime_calls.append(node)
 
         self.assertGreaterEqual(
-            len(runtime_calls), 3, "Expected Studio server to construct sandboxed GAMSRuntime instances"
+            len(runtime_calls), 3, "Expected Studio server to construct sandboxed runtimes"
         )
         for call in runtime_calls:
             kw_map = {kw.arg: kw.value for kw in call.keywords if kw.arg is not None}

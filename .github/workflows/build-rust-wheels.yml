@@ -8,9 +8,8 @@ on:
       - 'Cargo.*'
       - 'packages/opengams-fast/**'
       - 'pyproject.toml'
-      - 'opengams/_backend.py'
-      - 'opengams/_native*.py'
-      - 'tests/*native*.py'
+      - 'opengams/**'
+      - 'tests/**'
       - '.github/workflows/build-rust-wheels.yml'
 permissions:
   contents: read
@@ -33,10 +32,13 @@ jobs:
             tag: manylinux_2_28_aarch64
           - os: macos-15
             tag: macosx_14_0_arm64
+          - os: macos-15-intel  # GitHub has Intel Macs until autumn 2027
+            tag: macosx_11_0_x86_64
+            macos: '11.0'
           - os: windows-2022
             tag: win_amd64
     env:
-      MACOSX_DEPLOYMENT_TARGET: '14.0'
+      MACOSX_DEPLOYMENT_TARGET: ${{ matrix.macos || '14.0' }}
       OPENBLAS_NUM_THREADS: '1'
       OMP_NUM_THREADS: '1'
     steps:
@@ -64,6 +66,25 @@ jobs:
           rustup default stable
           python -m pip install "maturin>=1.9,<2"
           python packages/opengams-fast/build.py
+      # PyPI may not have this wheel yet. The script and the versions are those of build-ipopt-wheels.yml.
+      - name: Build IPOPT for Macs with an Intel processor
+        if: matrix.os == 'macos-15-intel'
+        env:
+          CONDA_OVERRIDE_OSX: ${{ matrix.macos }}
+        run: |
+          set -euo pipefail
+          mamba="$RUNNER_TEMP/micromamba"
+          curl -fsSL --retry 3 -o "$mamba" https://github.com/mamba-org/micromamba-releases/releases/download/2.10.0-1/micromamba-osx-64
+          echo "0d6a447ffb45a422089b10da0ee284a975e3c511e8445d561ce527626c542324  $mamba" | shasum -a 256 -c
+          chmod +x "$mamba"
+          export MAMBA_ROOT_PREFIX="$RUNNER_TEMP/mamba-root"
+          "$mamba" create --yes --no-rc --override-channels -c conda-forge -p "$RUNNER_TEMP/ipopt-prefix" \
+            "ipopt=3.14.*" "mumps-seq=5.8.*" "libblas=*=*openblas" "liblapack=*=*openblas"
+          python -m pip install "setuptools>=77" build twine
+          python packages/opengams-ipopt/scripts/bundle_ipopt.py --prefix "$RUNNER_TEMP/ipopt-prefix" \
+            --pkgs-dir "$MAMBA_ROOT_PREFIX/pkgs" --platform-tag ${{ matrix.tag }} --builder pep517 --output-dir dist-ipopt
+          # The test below must not find the libraries outside the wheel.
+          rm -rf "${RUNNER_TEMP:?}/ipopt-prefix" "${RUNNER_TEMP:?}/mamba-root"
       - name: Install and test both distributions without system MPFR
         shell: bash
         run: |
@@ -75,12 +96,14 @@ jobs:
           else
             source "$RUNNER_TEMP/clean/bin/activate"
           fi
+          [[ ! -d dist-ipopt ]] || export PIP_FIND_LINKS="$PWD/dist-ipopt"
           python -m pip install ".[manage]" highspy==1.16.1 dist/*.whl
           python -I - <<'PY'
           import ctypes, sys
           names = {
               "linux": ["libmpfr.so.6"],
-              "darwin": ["libmpfr.6.dylib", "/opt/homebrew/opt/mpfr/lib/libmpfr.6.dylib"],
+              "darwin": ["libmpfr.6.dylib", "/opt/homebrew/opt/mpfr/lib/libmpfr.6.dylib",
+                         "/usr/local/opt/mpfr/lib/libmpfr.6.dylib"],
               "win32": ["libmpfr-6.dll"],
           }
           for name in names[sys.platform]:
@@ -92,6 +115,38 @@ jobs:
           PY
           python -I tests/check_native_wheel.py ${{ matrix.tag }}
           python -I -m unittest discover -s tests -p test_native_backend.py
+          python -I -m unittest discover -s tests -p test_manage_runner.py -k rust_runs_every_step
+          # Balancing a SAM and CGE models, with the IPOPT of this system
+          python -I -m unittest discover -s tests -p test_balancing.py
+          python -I -m unittest discover -s tests -p test_solver_scaling.py -k values_in_millions -k equation_levels_after_a_change -k all_attempts_share
+          python -I -m unittest discover -s tests -p test_tutorials.py -k small_cge
+          # Excel files, drives, folder names and encodings of this system
+          python -I -m unittest discover -s tests -p test_m3_excel.py
+          python -I -m unittest discover -s tests -p test_new_user.py
+          python -I -m unittest discover -s tests -p test_windows_files.py
+
+          # As users do it: a new installation, and an update from the last release
+          # with and without [fast]. Nobody sets OPENGAMS_BACKEND.
+          unset OPENGAMS_BACKEND
+          version=$(python -I -c 'import opengams; print(opengams.__version__)')
+          python -m pip wheel --quiet --no-deps --wheel-dir "$RUNNER_TEMP/root" .
+          links=(--no-index --find-links "$RUNNER_TEMP/root" --find-links dist)
+          tries=("" "opengams<$version" "opengams[fast]<$version")
+          # Before 0.8.0 there was no opengams-fast for these computers.
+          [[ ${{ matrix.tag }} != macosx_11_0_x86_64 ]] || tries=("" "opengams<$version")
+          for before in "${tries[@]}"; do
+            python -m venv --clear "$RUNNER_TEMP/user"
+            bin="$RUNNER_TEMP/user/bin"
+            [[ "$RUNNER_OS" != Windows ]] || bin="$RUNNER_TEMP/user/Scripts"
+            [[ -z "$before" ]] || "$bin/python" -m pip install --quiet "$before"
+            "$bin/python" -m pip install "${links[@]}" --upgrade opengams
+            "$bin/python" -m pip check
+            (cd "$RUNNER_TEMP" && "$bin/opengams" doctor) > "$RUNNER_TEMP/doctor.txt" || { cat "$RUNNER_TEMP/doctor.txt"; exit 1; }
+            grep "Engine: Rust $version" "$RUNNER_TEMP/doctor.txt"
+            (cd "$RUNNER_TEMP" && "$bin/opengams" library run trnsport) > "$RUNNER_TEMP/run.txt" 2> "$RUNNER_TEMP/err.txt"
+            grep "153.675" "$RUNNER_TEMP/run.txt"
+            if [[ -s "$RUNNER_TEMP/err.txt" ]]; then cat "$RUNNER_TEMP/err.txt"; exit 1; fi
+          done
           SCRIPT
           case "$RUNNER_OS" in
             Linux)
@@ -113,3 +168,149 @@ jobs:
           name: opengams-fast-${{ matrix.tag }}
           path: dist/*.whl
           if-no-files-found: error
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        if: matrix.os == 'macos-15-intel'
+        with:
+          name: test-only-ipopt-${{ matrix.tag }}
+          path: dist-ipopt/*.whl
+          if-no-files-found: error
+
+  rosetta:
+    name: Intel Python on an Apple processor (Rosetta)
+    needs: [wheel, without-engine]
+    runs-on: macos-15
+    timeout-minutes: 30
+    env:
+      OPENBLAS_NUM_THREADS: '1'
+      OMP_NUM_THREADS: '1'
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0
+        with:
+          python-version: '3.12'
+          architecture: x64
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
+        with:
+          pattern: opengams-fast-*
+          merge-multiple: true
+          path: offered
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
+        with:
+          name: test-only-ipopt-macosx_11_0_x86_64
+          path: offered
+      - name: Let pip choose among all wheels, then solve
+        # This Python has code for both processors. A program started from an Intel shell takes the Intel code.
+        shell: arch -x86_64 /bin/bash {0}
+        run: |
+          set -euo pipefail
+          ls offered
+          python -m venv "$RUNNER_TEMP/user"
+          source "$RUNNER_TEMP/user/bin/activate"
+          python -I - <<'PY'
+          import platform, subprocess
+          translated = subprocess.run(["sysctl", "-n", "sysctl.proc_translated"], capture_output=True, text=True).stdout.strip()
+          print(platform.machine(), platform.mac_ver()[0], "translated:", translated)
+          assert (platform.machine(), translated) == ("x86_64", "1")
+          PY
+          python -m pip install --find-links offered ".[manage]"
+          python -m pip check
+          python -I - <<'PY'
+          from importlib.metadata import distribution
+          for name in ("opengams-fast", "opengams-ipopt"):
+              tags = [line for line in distribution(name).read_text("WHEEL").splitlines() if line.startswith("Tag:")]
+              print(name, tags)
+              assert all(tag.endswith("macosx_11_0_x86_64") for tag in tags), tags
+          PY
+          (cd "$RUNNER_TEMP" && opengams doctor)
+          (cd "$RUNNER_TEMP" && opengams doctor) | grep "Engine: Rust"
+          (cd "$RUNNER_TEMP" && opengams library run trnsport) | grep "153.675"
+          python -I -m unittest discover -s tests -p test_native_backend.py
+          python -I -m unittest discover -s tests -p test_manage_runner.py -k rust_runs_every_step
+          python -I -m unittest discover -s tests -p test_balancing.py
+          python -I -m unittest discover -s tests -p test_solver_scaling.py -k values_in_millions -k equation_levels_after_a_change -k all_attempts_share
+          python -I -m unittest discover -s tests -p test_tutorials.py -k small_cge
+
+  without-engine:
+    name: wheel without an engine
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
+          persist-credentials: false
+      - name: Write the wheel
+        run: python3 packages/opengams-fast/without_engine.py dist
+      - name: Install it on Alpine Linux, which has no built engine
+        run: |
+          docker run --rm -v "$PWD:/src:ro" python:3.12-alpine sh -euc '
+            cp -r /src /tmp/src
+            cd /tmp/src
+            pip install --quiet . dist/*.whl
+            pip check
+            cd /tmp
+            opengams doctor > doctor.txt || { cat doctor.txt; exit 1; }
+            grep "Engine: Python" doctor.txt
+            grep "No Rust engine is installed" doctor.txt
+            opengams library run trnsport > run.txt 2> err.txt
+            grep "153.675" run.txt
+            if [ -s err.txt ]; then cat err.txt; exit 1; fi
+          '
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: opengams-fast-without-engine
+          path: dist/*.whl
+          if-no-files-found: error
+
+  suite:
+    name: Test suite with Rust as the default
+    needs: wheel
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0
+        with:
+          python-version: '3.12'
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
+        with:
+          name: opengams-fast-manylinux_2_28_x86_64
+          path: dist
+      - run: pip install -e ".[manage]" dist/*.whl
+      - name: Run every test that does not need the Python engine
+        run: |
+          python - <<'PY'
+          import os
+          import pathlib
+          import sys
+          import unittest
+
+          from opengams import _backend
+
+          assert "OPENGAMS_BACKEND" not in os.environ and _backend.select()[1], "Rust is not the default here"
+          # One test per line, with its reason after a #. The other jobs run them.
+          lines = pathlib.Path("tests/python_engine.txt").read_text(encoding="utf-8").splitlines()
+          listed = {line.partition("#")[0].strip() for line in lines} - {""}
+          found = set()
+
+          def rest(suite):
+              for test in suite:
+                  if isinstance(test, unittest.TestSuite):
+                      yield from rest(test)
+                  elif test.id() in listed:
+                      found.add(test.id())
+                  else:
+                      yield test
+
+          tests = unittest.TestSuite(rest(unittest.defaultTestLoader.discover("tests")))
+          if listed != found:
+              sys.exit(f"Not a test: {sorted(listed - found)}")
+          print(f"{len(found)} tests need the Python engine")
+          sys.exit(not unittest.TextTestRunner(verbosity=2).run(tests).wasSuccessful())
+          PY

@@ -1225,7 +1225,7 @@ put out; put fr_a FR_A.l / e /;"""), "FR_A    3.500000000000000\ne\n")
 
     def test_path_for_cns(self) -> None:
         """S_MAIN: PATH solves MCP and CNS."""
-        with self.assertLogs("opengams.solvers.registry", "WARNING"):
+        with self.assertLogs("opengams", "WARNING"):
             ctx = run_gams("Variable x; x.l = 1; Equation e; e.. sqr(x) =e= 4; Model m / e /; option cns = path; Solve m using cns;")
         self.assertAlmostEqual(ctx.solves[0].result.primal[0], 2.0)
         self.assertIn("'path'", ctx.solves[0].result.message)

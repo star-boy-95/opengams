@@ -31,8 +31,9 @@ from functools import partial
 from pathlib import Path
 from typing import Any, Callable, Iterator, Optional
 
+from opengams import _native_client
 from opengams.errors import Terminated
-from opengams.lang import external, preprocessor
+from opengams.lang import external
 from opengams.manage import runner
 
 logger = logging.getLogger(__name__)
@@ -297,7 +298,7 @@ class Workers:
     def add(self, name: str, function: Callable[..., Any], *args: Any) -> None:
         scratch = Path(self._scratch.name) / str(len(self._waiting))
         level = logging.getLogger("opengams").getEffectiveLevel()
-        self._waiting.append((name, scratch, pickle.dumps((level, preprocessor.scratch_dir(), scratch, function, args))))
+        self._waiting.append((name, scratch, pickle.dumps((level, external.scratch_dir(), scratch, function, args))))
 
     def start(self) -> None:
         if threading.current_thread() is threading.main_thread():  # Python allows this only there
@@ -524,7 +525,8 @@ def _main(lock_path: str) -> None:
     logging.getLogger("opengams").setLevel(level)
     try:
         copy_scratch(parent_scratch, scratch)
-        with preprocessor.use_scratch_dir(str(scratch)):
+        _native_client.folder = scratch.parent  # the parent process removes it, however this one ends
+        with external.use_scratch_dir(str(scratch)):
             value = function(*args, on_event=lambda event: send("event", event))
     except Exception as exc:
         send("failed", _pack(exc))

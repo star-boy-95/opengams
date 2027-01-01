@@ -51,7 +51,62 @@ pub(crate) struct Books {
     pub gdxout: String,
     pub last_line: usize,
 }
+/// The files and their settings between two programs, when all are closed.
+#[derive(Debug, Default, serde::Serialize, serde::Deserialize)]
+pub(crate) struct Note {
+    files: BTreeMap<String, FileNote>,
+    current: String,
+    gdxin: String,
+    gdxout: String,
+}
+#[derive(Debug, serde::Serialize, serde::Deserialize)]
+struct FileNote {
+    path: String,
+    attrs: BTreeMap<String, usize>,
+    tolerance: f64,
+    count: usize,
+}
+impl Note {
+    pub fn names(&self) -> impl Iterator<Item = &String> {
+        self.files.keys()
+    }
+}
+
 impl Books {
+    pub fn note(&self) -> Note {
+        let files = self.files.iter().map(|(name, f)| {
+            let note = FileNote {
+                path: f.path.clone(),
+                attrs: f.attrs.iter().map(|(&k, &v)| (k.into(), v)).collect(),
+                tolerance: f.tolerance,
+                count: f.count,
+            };
+            (name.clone(), note)
+        });
+        Note {
+            files: files.collect(),
+            current: self.current.clone(),
+            gdxin: self.gdxin.clone(),
+            gdxout: self.gdxout.clone(),
+        }
+    }
+    pub fn resume(&mut self, note: &Note) -> Result<()> {
+        for (name, f) in &note.files {
+            let mut out = Output::new(name, &f.path);
+            for (key, value) in &mut out.attrs {
+                if let Some(&old) = f.attrs.get(*key) {
+                    *value = old;
+                }
+            }
+            out.tolerance = f.tolerance;
+            out.count = f.count;
+            self.files.insert(name.clone(), out);
+        }
+        self.current.clone_from(&note.current);
+        self.gdxin.clone_from(&note.gdxin);
+        self.gdxout.clone_from(&note.gdxout);
+        Ok(())
+    }
     pub fn declare(&mut self, spec: &FileSpec) {
         self.files
             .entry(spec.name.clone())
@@ -99,6 +154,7 @@ fn fit(text: String, width: usize, side: usize) -> String {
     format!("{}{}{}", " ".repeat(left), text, " ".repeat(gap - left))
 }
 
+#[derive(Clone)]
 pub(crate) enum Piece {
     Text(String),
     Page {
@@ -126,6 +182,7 @@ impl Piece {
     }
 }
 
+#[derive(Clone)]
 struct Run {
     row: usize,
     start: usize,
@@ -133,6 +190,7 @@ struct Run {
     pieces: Vec<Piece>,
     later: Vec<std::ops::Range<usize>>,
 }
+#[derive(Clone)]
 struct Area {
     lines: Vec<String>,
     row: usize,
@@ -256,6 +314,7 @@ pub(crate) enum OutputValue {
     Number(f64),
     Page,
 }
+#[derive(Clone)]
 pub(crate) struct Output {
     pub name: String,
     pub path: String,
@@ -673,6 +732,10 @@ impl Output {
         }
         self.count += 1;
         Ok(())
+    }
+    /// The file as it would be if it were closed now.
+    pub fn text(&self, line: usize) -> Result<String> {
+        self.clone().finish(line)
     }
     pub fn finish(&mut self, line: usize) -> Result<String> {
         self.page(line)?;

@@ -191,8 +191,44 @@ impl Runtime<'_> {
         for stmt in &self.program.statements {
             if let Statement::Declare(items) = stmt {
                 for d in items.iter().filter(|d| d.kind == SymbolKind::Param) {
-                    declared.insert(d.name.as_str(), d);
+                    // A bare declaration keeps what an earlier program computed.
+                    let loaded = || {
+                        self.source
+                            .batches
+                            .iter()
+                            .any(|b| b.entries.iter().any(|e| e.name == d.name))
+                    };
+                    let done = self.options.context.as_ref();
+                    if d.data.is_some()
+                        || done.is_none_or(|c| !c.overridden.contains(&d.name))
+                        || loaded()
+                    {
+                        declared.insert(d.name.as_str(), d);
+                    }
                 }
+            }
+        }
+        if self.options.cli_options.is_some() {
+            let unknown = values
+                .keys()
+                .filter(|k| !declared.contains_key(k.as_str()))
+                .map(|k| format!("'{k}'"))
+                .collect::<Vec<_>>();
+            if !unknown.is_empty() {
+                let names = unknown.join(", ");
+                let available = if declared.is_empty() {
+                    "(none)".to_owned()
+                } else {
+                    declared.keys().copied().collect::<Vec<_>>().join(", ")
+                };
+                return Err(Diagnostic::new(
+                    "CallOptionError",
+                    0,
+                    0,
+                    format!(
+                        "Unknown parameter(s) in --param: {names}. Available parameters: {available}"
+                    ),
+                ));
             }
         }
         for (name, value) in values {

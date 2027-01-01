@@ -9,9 +9,34 @@ pub struct Generator {
     words: [u32; N],
     pos: usize,
     normal: Option<f64>,
+    /// Draws made by this generator.
+    pub(crate) draws: u64,
+}
+
+/// A place in a stream.
+#[derive(Debug, Default, serde::Serialize, serde::Deserialize)]
+pub(crate) struct Place {
+    words: Vec<u32>,
+    pos: usize,
+    normal: Option<f64>,
 }
 
 impl Generator {
+    pub(crate) fn place(&self) -> Place {
+        Place {
+            words: self.words.to_vec(),
+            pos: self.pos,
+            normal: self.normal,
+        }
+    }
+    pub(crate) fn at(place: &Place) -> Option<Self> {
+        Some(Self {
+            words: place.words.as_slice().try_into().ok()?,
+            pos: (place.pos <= N).then_some(place.pos)?,
+            normal: place.normal,
+            draws: 0,
+        })
+    }
     pub fn new(seed: u64) -> Self {
         let keys = [seed as u32, (seed >> 32) as u32];
         let count = if keys[1] != 0 { 2 } else { 1 };
@@ -42,6 +67,7 @@ impl Generator {
             words: a,
             pos: N,
             normal: None,
+            draws: 0,
         }
     }
 
@@ -96,6 +122,7 @@ impl Generator {
     }
 
     pub fn draw(&mut self, name: &str, args: &[f64], line: usize) -> Result<f64> {
+        self.draws += 1;
         if let Some(count) = arity(name)
             && args.len() != count
         {

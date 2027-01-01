@@ -1,12 +1,15 @@
 //! Small nonlinear models can be checked by a second solver. All of the
 //! attempts draw from the same time and iteration budgets.
-use super::{Candidate, Problem, Result, Solution, Solve, System, TOL, local};
+use super::local::{STEPS, TIME};
+use super::{Problem, Result, Solution, Solve, System, TOL, local};
 use crate::auglag;
+use crate::clock::Instant;
 use crate::error::{Diagnostic, decided};
-use std::time::Instant;
 
 enum Recheck {
-    Clear,
+    /// Nothing speaks against the point. The reason says why the check for a
+    /// saddle point is not finished, if it is not.
+    Clear(Option<&'static str>),
     Unconfirmed,
     Disputed,
 }
@@ -116,22 +119,7 @@ impl Search<'_> {
                 "incomplete multipliers for descent check",
             ));
         }
-        let sign = if self.s.maximize { -1. } else { 1. };
-        let mut c = Candidate {
-            status: 0,
-            primal: other.primal.clone(),
-            lower_dual: other.reduced.iter().map(|r| (sign * r).max(0.)).collect(),
-            upper_dual: other.reduced.iter().map(|r| (-sign * r).max(0.)).collect(),
-            multipliers: left
-                .rows
-                .iter()
-                .zip(&other.duals)
-                .filter(|(r, _)| r.sense != "n")
-                .map(|(_, price)| -sign * price)
-                .collect(),
-            iterations: 0,
-            regularization: 0.,
-        };
+        let mut c = local::reported(left, self.s, other);
         let mut session = System::new(left, self.s)?;
         let mut at = session.primal(left, &c.primal)?;
         // The second solver uses a different evaluation tree. Audit the
@@ -187,38 +175,37 @@ impl Search<'_> {
         } else {
             left
         };
+        let c = session.priced(c, &at);
         // The built-in solver already checked stationarity. At the
         // iteration boundary still require the independent feasibility
         // and coefficient audit above, but do not launch more solves.
-        if budget.is_none()
-            || session
-                .dual_bound(&c, &at.values, &at.jac)
-                .is_some_and(|gap| gap <= TOL)
-        {
-            return Ok(Recheck::Clear);
+        let bound = session.dual_bound(left, &c, &at.values, &at.jac);
+        if bound.is_some_and(|gap| gap <= TOL) {
+            return Ok(Recheck::Clear(None));
+        }
+        if budget.is_none() {
+            let time = self.seconds() <= 0.;
+            let why = if time { TIME } else { STEPS };
+            return Ok(Recheck::Clear(Some(why)));
         }
         let minimum = session.local_minimum(left, &c, &at)?;
         first.iterations = first.iterations.saturating_add(session.iterations);
-        let rejected = match minimum {
-            local::Minimum::Better(trial) => trial
-                .primal
-                .iter()
-                .zip(&c.primal)
-                .any(|(new, old)| (new - old).abs() > 1e-4 * old.abs().max(1.)),
-            local::Minimum::Rejected(_) => session.descent,
-            local::Minimum::Confirmed => false,
-        };
-        Ok(if rejected {
-            Recheck::Unconfirmed
-        } else {
-            Recheck::Clear
+        let moved = |(new, old): (&f64, &f64)| (new - old).abs() > 1e-4 * old.abs().max(1.);
+        Ok(match minimum {
+            local::Minimum::Better(trial) if trial.primal.iter().zip(&c.primal).any(moved) => {
+                Recheck::Unconfirmed
+            }
+            local::Minimum::Better(_) => Recheck::Clear(None),
+            local::Minimum::Rejected(_) if session.descent => Recheck::Unconfirmed,
+            // Restarts that do not return say nothing about the point.
+            _ => Recheck::Clear(session.unchecked),
         })
     }
 
     /// A small model that IPOPT did not settle can benefit from a
     /// different search. All attempts start from the original point.
     /// Keep a feasible intermediate point in preference to no solution.
-    pub(super) fn retry(&self, mut first: Solution) -> Result<Solution> {
+    pub(super) fn retry(&self, mut first: Solution, fit_pending: &mut bool) -> Result<Solution> {
         let stopped = self.limit() > 3000 && first.iterations >= 3000 && first.model_status != 5;
         let Some(left) = self.remaining(first.iterations, f64::INFINITY) else {
             return Ok(first);
@@ -229,9 +216,16 @@ impl Search<'_> {
         first.iterations = first.iterations.saturating_add(second.iterations);
         if second.model_status == 2 {
             match decided(self.recheck(&mut first, &second))? {
-                Some(Recheck::Clear) => {}
-                None | Some(Recheck::Unconfirmed) => return Ok(first),
+                Some(Recheck::Clear(why)) => second.unchecked = why,
+                // A feasible point says more than a search without one.
+                None | Some(Recheck::Unconfirmed) => {
+                    if !matches!(first.model_status, 5 | 6 | 12 | 14) {
+                        return Ok(first);
+                    }
+                    (second.model_status, second.solve_status) = (7, 4);
+                }
                 Some(Recheck::Disputed) => {
+                    *fit_pending = false;
                     second.model_status = 7;
                     second.solve_status = 4;
                 }
@@ -244,6 +238,19 @@ impl Search<'_> {
             return Ok(second);
         }
 
+        // A retry of IPOPT from the same start can use up the whole budget.
+        // Try the direct loss first only after both solvers failed, with
+        // no feasible intermediate point left to refine.
+        if stopped
+            && first.model_status == 12
+            && second.model_status != 7
+            && std::mem::take(fit_pending)
+        {
+            super::dependent::fit::retry(self.p, self.s, self.targets, self.started, &mut first);
+            if first.model_status == 2 {
+                return Ok(first);
+            }
+        }
         // IPOPT's first attempt is capped to leave room for the second
         // solver. A real user limit still bounds the final attempt.
         if stopped
@@ -253,7 +260,7 @@ impl Search<'_> {
         {
             first = third;
         }
-        if second.model_status == 7 && matches!(first.model_status, 5 | 6 | 12 | 14) {
+        if says_more(self.s, &second, &first) {
             second.iterations = first.iterations;
             return Ok(second);
         }
@@ -300,23 +307,115 @@ impl Search<'_> {
                 return Ok(first);
             }
         }
-        if second.model_status == 2
-            && !matches!(
-                decided(self.recheck(&mut first, &second))?,
-                Some(Recheck::Clear)
-            )
-        {
-            second.model_status = 7;
-            second.solve_status = 4;
+        if second.model_status == 2 {
+            match decided(self.recheck(&mut first, &second))? {
+                Some(Recheck::Clear(why)) => second.unchecked = why,
+                _ => (second.model_status, second.solve_status) = (7, 4),
+            }
         }
         second.iterations = first.iterations;
         Ok(second)
     }
 }
 
+/// Whether the unconfirmed point of the other solver says more than the
+/// result of the first one. That may be not feasible, or a limit may have
+/// ended its search at a point that is not better.
+fn says_more(s: &Solve, second: &Solution, first: &Solution) -> bool {
+    let sign = if s.maximize { -1. } else { 1. };
+    let not_worse = || match (second.objective, first.objective) {
+        (Some(second), Some(first)) => sign * second <= sign * first,
+        _ => false,
+    };
+    second.model_status == 7
+        && match (first.model_status, first.solve_status) {
+            (5 | 6 | 12 | 14, _) => true,
+            (7, 2) => second.solve_status == 1 && not_worse(),
+            _ => false,
+        }
+}
+
 #[cfg(test)]
 mod tests {
     use crate::{Job, run};
+
+    /// The built-in search stops between the rows of this blend. Taken for a
+    /// feasible point, that end would keep IPOPT from its next attempt.
+    #[test]
+    fn an_unproven_miss_of_the_other_solver_is_not_a_feasible_point() {
+        if !opengams_native::precise::available() {
+            return;
+        }
+        let (p, mut s) = super::super::newton::tests::with_objective(
+            "set i/1*3/;parameters a(i)/1 -.67,2 -.96,3 -.27/,c(i)/1 .99,2 .08,3 -.75/,
+             m(i)/1 12.9e6,2 19e6,3 11.2e6/;
+             positive variables x(i),q(i);variable z;x.up(i)=m(i);q.up(i)=1e7;q.l(i)=5e6;
+             x.l(i)=1e6;x.l('3')=1e7;equations o,e,f,g;
+             o..z=e=sum(i,a(i)*(x(i)/1e7)*(q(i)/1e7)+c(i)*(x(i)/1e7)-.3*(q(i)/1e7));
+             e..sum(i,x(i)/1e7)=l=1.71;f..sum(i,(x(i)/1e7)*(q(i)/1e7))=e=.9057;
+             g..sum(i,q(i)/1e7)=g=1.22;model test/all/;",
+            "nlp",
+            "z",
+        );
+        s.maximize = true;
+        let found = super::auglag::probe(&p, &s).unwrap();
+        assert_eq!((found.model_status, found.solve_status), (6, 4));
+    }
+
+    #[test]
+    fn a_limit_does_not_hide_the_better_point_of_the_other_solver() {
+        let end = |model_status, solve_status, objective| super::Solution {
+            model_status,
+            solve_status,
+            objective: Some(objective),
+            ..Default::default()
+        };
+        let s = |maximize| super::Solve {
+            name: "m".into(),
+            line: 1,
+            kind: "nlp".into(),
+            objective: "z".into(),
+            maximize,
+        };
+        let (limit, normal) = (end(7, 2, -4e-10), end(7, 1, 3e-3));
+        assert!(super::says_more(&s(true), &normal, &limit));
+        assert!(!super::says_more(&s(false), &normal, &limit));
+        assert!(!super::says_more(&s(true), &normal, &end(7, 4, -4e-10)));
+        assert!(!super::says_more(&s(true), &end(7, 4, 3e-3), &limit));
+        assert!(super::says_more(&s(false), &normal, &end(12, 2, -1.)));
+        assert!(!super::says_more(&s(true), &end(12, 2, 1.), &end(5, 1, 0.)));
+    }
+
+    #[test]
+    fn convex_quadratic_on_a_simplex_has_a_confirmed_minimum() {
+        if !opengams_native::nonlinear::available() || !opengams_native::precise::available() {
+            return;
+        }
+        // Q Q' + 0.01 I is positive definite. At 41 columns the 0.7.3
+        // Rust engine left this problem without a verdict.
+        // Exercise both the dense and sparse curvature checks.
+        for n in [41, 60] {
+            let source = format!(
+                "set i /i1*i{n}/; alias (i,j,k); parameter q(i,j),s(i,j);
+            q(i,j)=0.1*cos(ord(i)*ord(j));
+            s(i,j)=sum(k,q(i,k)*q(j,k))+0.01$(ord(i)=ord(j));
+            positive variables x(i); variable z; equations o,b;
+            o..z=e=sum((i,j),x(i)*s(i,j)*x(j))-sum(i,0.01*ord(i)/{n}*x(i));
+            b..sum(i,x(i))=e=1; model m/all/; solve m using qcp min z;"
+            );
+            let out = run(&Job {
+                source,
+                ..Job::default()
+            });
+            let result = &out["solves"][0];
+            assert_eq!(result["solve_status"], 1, "{result}");
+            assert_eq!(result["model_status"], 2, "{result}");
+            if n == 41 {
+                assert!((result["objective"].as_f64().unwrap() + 0.005827938).abs() < 1e-7);
+            }
+        }
+    }
+
     #[test]
     fn a_second_solver_cannot_override_a_lost_coefficient() {
         if !opengams_native::nonlinear::available() || !opengams_native::precise::available() {

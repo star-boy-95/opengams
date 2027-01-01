@@ -1,5 +1,9 @@
 //! Strings cross the ABI. A host exchange can request symbols only during invoke.
-use opengams_engine::{Job, host::Host};
+use opengams_engine::{
+    Job,
+    host::Host,
+    log::{Listener, Recorder},
+};
 use pyo3::{exceptions::PyValueError, prelude::*};
 use serde_json::Value;
 
@@ -26,15 +30,56 @@ impl Host for Bridge {
     }
 }
 
+/// Passes messages on without an answer. A message that cannot be shown must not end a run.
+#[derive(Debug)]
+struct Say(Py<PyAny>);
+
+impl Listener for Say {
+    fn say(&self, text: &str, warning: bool) {
+        Python::attach(|py| {
+            if let Err(e) = self.0.call1(py, (text, warning)) {
+                e.write_unraisable(py, None);
+            }
+        });
+    }
+}
+
+/// Hands over the records of solves. One that the caller cannot take stays in the reply.
+#[derive(Debug)]
+struct Solved(Py<PyAny>);
+
+impl Recorder for Solved {
+    fn solved(&self, record: &Value) -> bool {
+        let text = record.to_string();
+        Python::attach(|py| match self.0.call1(py, (text,)) {
+            Ok(_) => true,
+            Err(e) => {
+                e.write_unraisable(py, None);
+                false
+            }
+        })
+    }
+}
+
 #[pyfunction]
-#[pyo3(signature = (payload, exchange=None))]
-fn run(py: Python<'_>, payload: String, exchange: Option<Py<PyAny>>) -> PyResult<String> {
+#[pyo3(signature = (payload, exchange=None, say=None, solved=None))]
+fn run(
+    py: Python<'_>,
+    payload: String,
+    exchange: Option<Py<PyAny>>,
+    say: Option<Py<PyAny>>,
+    solved: Option<Py<PyAny>>,
+) -> PyResult<String> {
     py.detach(move || {
         let mut job: Job =
             serde_json::from_str(&payload).map_err(|e| PyValueError::new_err(e.to_string()))?;
+        let bridge = exchange.map(|x| std::rc::Rc::new(Bridge(x)));
         if job.options.allow_exec && job.options.allow_file_io {
-            job.options.host = exchange.map(|x| std::rc::Rc::new(Bridge(x)) as _);
+            job.options.host = bridge.clone().map(|x| x as _);
         }
+        job.options.caller = bridge.map(|x| x as _);
+        job.options.listener = say.map(|x| std::rc::Rc::new(Say(x)) as _);
+        job.options.recorder = solved.map(|x| std::rc::Rc::new(Solved(x)) as _);
         let mut out = opengams_engine::run(&job);
         out.as_object_mut().unwrap().remove("before");
         Ok(out.to_string())
@@ -120,7 +165,7 @@ fn set_temporary_folder(path: std::path::PathBuf) -> bool {
 
 #[pymodule]
 fn _native(m: &Bound<'_, PyModule>) -> PyResult<()> {
-    m.add("ABI_VERSION", 5)?;
+    m.add("ABI_VERSION", 6)?;
     m.add("__version__", env!("CARGO_PKG_VERSION"))?;
     m.add_function(wrap_pyfunction!(_configure, m)?)?;
     m.add_function(wrap_pyfunction!(set_temporary_folder, m)?)?;

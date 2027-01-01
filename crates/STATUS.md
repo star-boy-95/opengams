@@ -1,14 +1,13 @@
 # Rust engine handoff
 
-The Rust engine runs a GAMS program from source text to results. It is
-meant to ship as an optional engine in 0.7.0. Python stays the default
-and the reference, pinned at e1f53d87 (OpenGAMS 0.6.4). The Python
-package in this branch is older and unchanged.
+The Rust engine runs a GAMS program from source text to results. It has been
+the default since 0.8.0 and was optional in 0.7. The Python engine stays the
+reference and takes over where Rust cannot run a program. The reference is
+pinned at a0c8d555, the Python engine of OpenGAMS 0.7.3.
 
 Current counts are in [PARITY.md](PARITY.md), written by complete replays
 only. The remaining differences and their verdicts are listed there under
 Remaining differences. Progress by date stays in the git history.
-The present counts come from the engine at ad6d79f.
 The test `solution_checks` holds reviewed models with a known answer. A wrong
 verdict on one of them fails the build.
 
@@ -24,7 +23,7 @@ with the solver extras. Run from the repository root.
 ```sh
 cargo build --locked --release
 sh crates/check.sh
-python crates/parity/run.py --work "$WORK/current" --cache "$CACHE" library tutorials tests random random-review models ordinary listings public steel --public-recheck crates/parity/public-recheck.txt --trust-fixtures --timeout 180 --jobs 4 --report
+python crates/parity/run.py --work "$WORK/current" --cache "$CACHE" library tutorials tests random random-review models ordinary cge listings public steel --public-recheck crates/parity/public-recheck.txt --trust-fixtures --timeout 180 --jobs 4 --report
 ```
 
 `--jobs` replays several inputs at once and keeps the input order. Use
@@ -34,15 +33,18 @@ alone before blaming a change.
 
 On the development host use `WORK=/data/workspace/engine`,
 `CACHE=/data/workspace/zcode/corpus-cache`, activate `$WORK/venv`,
-source `$WORK/team/reference/pin.env` for the verified 0.6.4 archive,
+source the pin of the verified 0.7.3 archive as `$WORK/ref073b/half.sh` does,
 and set `TMPDIR=$WORK/tmp`, `PYTHONDONTWRITEBYTECODE=1`,
 `PYTHONHASHSEED=0`, `OMP_NUM_THREADS=1` and `OPENBLAS_NUM_THREADS=1`.
 For native HiGHS testing export
-`OPENGAMS_HIGHS_DIR=$WORK/highs` before building. It holds the unmodified
-library from the upstream 1.16.1 x86_64 Linux static MIT archive (SHA256
+`OPENGAMS_HIGHS_DIR=$WORK/highs-corrected-2` before building. It holds
+HiGHS 1.16.1 built from source with the two corrections that
+`packages/opengams-fast/build.py` applies, as in the released packages.
+`$WORK/highs` holds the unmodified library from the upstream 1.16.1 x86_64
+Linux static MIT archive (SHA256
 `c642f5d8115eed942be9a94f625eef05469a36a7bb93aeb7fb428a55bd906f5f`,
-unpacked with one leading directory removed). This is the same ae2dc9e
-revision as the reference highspy. It uses 32-bit HighsInt, libstdc++
+unpacked with one leading directory removed); an engine built with it still
+has both faults. This is the same ae2dc9e revision as the reference highspy. It uses 32-bit HighsInt, libstdc++
 and zlib. Omitting the variable builds a solver-unavailable adapter.
 To enable the native IPOPT tests on this host also export
 `OPENGAMS_IPOPT_LIB=$WORK/venv/lib/python3.12/site-packages/opengams_ipopt/_libs/libipopt.so.3`.
@@ -59,7 +61,7 @@ To start elsewhere, make a private
 work directory, run the library, tutorial and random groups without a
 cache, and use the pinned cache of scripts/corpus_sweep.py for public and
 steel. To record tests, export the absolute path of this checkout as
-`ENGINE`, extract `git archive e1f53d87` into an empty directory outside
+`ENGINE`, extract `git archive 0e34ef86` into an empty directory outside
 the checkout, and set the pin variables above. From the archive run
 `python "$ENGINE/crates/parity/capture.py" "$WORK/current/cases"`
 with a dedicated empty temporary directory. Replays use the package
@@ -209,6 +211,118 @@ Things that are easy to break and not obvious from one file:
   units or with another solver only proposes a point. Every test runs
   again in the original units. A verdict reached on different
   coefficients cannot be reversed by a retry (`Attempt::Disputed`).
+- `nonlinear/newton.rs` runs before IPOPT and the search for an MCP, but
+  their solution stands if they find one: with several solutions Newton's
+  steps often end at another one (7 % of random systems), and a program
+  must not get another equilibrium with a new version. Do not use its
+  digits either: 1e-10 in the start of the next solve can lead to another
+  solution there (19 of 1,700 solves of the CGE models). It takes systems
+  with at least as many equations as free columns and only proposes points. The length of the next simplified step, not the
+  residual, judges a trial point. Do not give up on short steps early:
+  three steps below 1e-3 in a row are normal far from the root. It gets at
+  most a quarter of `reslim` and `iterlim`. The solvers after it get the
+  rest of the time and all iterations, so that they take the same way as
+  without it. Below 100 iterations only the start is checked. A program that
+  names `ipopt` or `mcp` skips all of it.
+- `nonlinear/dependent.rs`: with dependent equations (accounting matrices)
+  the end of an IPOPT run depends on the BLAS kernel of the processor, not
+  on threads or load. Where IPOPT does not notice the dependence, its
+  prices grow to 1e14 and it stops at a wrong point, which the check
+  refuses, or it uses up its iterations. A second search leaves the
+  dependent equations out: `following` finds them, and IPOPT gets the others.
+  Never set its own option `dependency_detector`: IPOPT 3.14 then writes
+  outside its arrays in some models. The point counts at once if the model is linear but for a sum of convex functions of
+  one column each, and otherwise only if no other solver confirmed one. To test
+  this on one computer, set `OPENBLAS_CORETYPE` to `Haswell` (AVX2),
+  `SkylakeX` (AVX-512), `Sandybridge` and `Nehalem`. Open: a program that
+  names `ipopt`, where the first run uses up `iterlim` itself.
+- `nonlinear/local/isolated.rs` can only take a confirmed NLP optimum
+  back, never confirm one. It asks whether other solutions meet at the
+  point, if there are enough equations for all free columns. Looking at the
+  rows one by one is not enough: in `s =e= x*y; s =e= 0` the slope of `s`
+  hides that those of `x*y` vanish. So a step that all slopes together
+  leave free must change the rows as the slopes tell. If it does not, only
+  the proof that the point is isolated keeps the verdict.
+- `nonlinear/exact.rs` ends every NLP with an objective: Newton's method on
+  slopes, prices and active bounds from the point of the solver, in units
+  that balance the matrix. The unit of a column or price is its size over the
+  root of its weight in the objective. One factor for all would hide the
+  curvature of late periods. If that finds nothing, IPOPT searches in these
+  units (`again`). A point of its own passes `verify` in the units of the
+  model, or in own units (`own`: powers of two, so it is the same model to
+  the last bit) and then `stated`, which checks the rows and coefficients of
+  the model as written. Four rules there each stand for tests that failed
+  without them:
+  - A row counts by its own terms. Otherwise `x*y =e= 0` holds at 1e-9.
+  - If no solver has accepted the point, one flat direction is one too many.
+  - Prices that still move and yet carry a slope belong to no optimum
+    (`runs_off`): solutions meet there.
+  - A verdict in the units of the model does not count if the objective is
+    tiny there. All its slopes are below the tolerances.
+  These keep the search itself honest:
+  - It does not end while the levels still move and a step helps, however
+    short: in a curved valley every step is as short as rounding.
+  - What rounding can hide in the objective must be below 1e-6. Only the
+    levels count there. Prices of dependent rows drift without end, so the
+    first point at which the search could have ended is the one that stays.
+  - What is below 1e-16 of the largest quantity in balanced units is 0.
+    Without this, costs that vanish at the optimum are never settled.
+  - Of several equally good points the first one stays (`Found::idle`). A
+    level is kept only if its slope at the new point is 0 beside the terms
+    of the slope. In balanced units a small slope looks like none.
+  - Quantities that only a report asks for (`Report`) stay out and are
+    computed at the end. The prices of their rows are 0, solvers leave 1e-15
+    there, and units made of that stop the search in climate models. The
+    slope of the column must be a number: one that vanishes at the optimum
+    says nothing about the price. To tell constant slopes, every column moves
+    by its own factor. A ratio of prices is constant if both grow alike.
+  - A search that shrinks its full steps only by a constant factor ends
+    after 40 of them (`ENDLESS`), and no second one starts.
+  - A point that no solver has accepted is not confirmed if the start of
+    the user is feasible and better (`falls_short`).
+  - A search from the start of the user comes last. In a curve fit it can
+    lead to a much worse optimum than the other solvers find. It counts
+    early only if it ends beside the start (`beside_start`), like an economy
+    that starts in its base year.
+  - If the exact point fails the check, but only defined quantities without
+    curvature differ from the accepted point, and by less than 1e-9, the
+    verdict stays with the exact point, provided `stated` holds there. A
+    cost that ends at 0 is such a quantity.
+  - `own` divides every row by its size, large ones too, so that the verdict
+    is the same whatever the unit. Only the row with the objective keeps its
+    scale. A level that rounding leaves instead of 0, below 64 units in the
+    last place of the other terms of its rows, gets their unit, if the column
+    is linear everywhere. Under a root 1e-13 may be wrong for 4e-10.
+    Otherwise it would be a quantity of its own with a missed equation.
+- `newton::unmet` withdraws status 2 where a row is off by a thousandth of
+  its own terms. How far the point leaves its bounds shows the noise of the
+  solver. Levels within 10 times that noise of a bound count as on it, and
+  a row must be missed there as well. Otherwise empty flows of a pooling
+  model at -1e-8 cost a right verdict. At a bound other than 0 the level must
+  also agree with it to a thousandth, or the noise of a large flow excuses a
+  small quantity.
+- With a fixed objective `exact::refined` withdraws nothing. `sharp` has the
+  last word after every route that calls it: `searched` in `restart.rs`,
+  `solve_auglag`, and the attempts of `dependent.rs` with a check of their own.
+- A model with several optima can end at another one than in 0.7.3, better or
+  worse. An exact point beside the first one of IPOPT is confirmed at once,
+  where the check used to refuse it and a further search went elsewhere.
+- The order of the searches in `optimize`: IPOPT stops after 3000 iterations
+  or 80 % of the time for `exact::proven` and the table search, and then
+  repeats its path from the start. Going on from the interrupted point loses
+  its proof that a table is infeasible. The iterations of the first path
+  do not count twice. Only quadratic models go on from
+  there: a repeated path uses up their iterations. IPOPT also stops with
+  `AT_ROUNDING` where levels of 1e10 have no more digits to meet a tolerance
+  of 1e-9.
+- The sparse proof in own units comes before the dense search for descent,
+  which takes 20 s for 300 periods. Above 2000 rows or columns no dense
+  search follows a regular end of the solver, so there is nothing to put off.
+- The check of a CNS lets a row with zero slopes pass by its absolute
+  value. Before a start or a Newton point goes there, its residuals must be
+  small relative to the slopes. Otherwise `sqr(x) =e= -1e-8` is solved at 0.
+- `mcp/sparse.rs` must keep its pivot order and every rounding, because
+  the reference has the same elimination.
 - Small objective units: `ObjectiveScale` rescales objective bounds, the
   start and the multipliers too. A plateau below 1e-100 per relative step
   is left only by a line search in one variable. Otherwise the engine
@@ -322,14 +436,42 @@ The table therefore shows 4,852 matches and 148 differences, including
 and Rust agree. Reproduce one case with `--only '(?m)^cancellation[.]69$'`
 and the `random-review` group.
 
+## Verdicts added in 0.8.0
+
+Each of these can only take a verdict back or send the search on. The Python
+engine does not have them.
+
+- **Solutions that meet** (`nonlinear/local/isolated.rs`). At the origin of
+  `x*y =e= 0` two branches of solutions meet, and a better point can lie on
+  either. The slopes cannot see that. An optimum there needs a proof that the
+  equations leave no other point in a small box, or a step along the slopes that
+  a correction can take back to the equations. The step grows from 1e-2 to 1e6
+  times a column until the rows leave their slopes: over a short step a cubic
+  term, or `x*y/1e6` in a model in thousands, is too small to see, and a wrong
+  point would pass. A step of 1e-4 alone therefore proves nothing. Some right
+  optima where a product is written twice still end as 7/4.
+- **Tiny values** (`newton::rough`). An MCP, CNS or NLP without an objective
+  is refined after the solver stops. If an equation is still wrong by more than
+  1e-3 of its own terms, there is no verdict. A larger term in the same row can
+  hide the error. An NLP with an objective is covered as well, including its
+  inequalities (`newton::unmet`), unless `exact.rs` confirms the point.
+  Users are told in `docs/FEATURE_SUPPORT.md`.
+- **Integer models** (`integer_verdict` in `certificate.rs`). If the own proof
+  of a small model fails with the default gap, the result is an integer
+  solution (8) and no longer the word of HiGHS. Above 250 rows or columns, or
+  if a limit stops the proof, HiGHS counts, as in Python.
+- **Saddle points with `auglag`.** A search over the free directions replaces the
+  sample. It also tries each pair of columns that share a term, in units of
+  their ranges. Above 2,000 columns, or if the time runs out, the old check
+  decides and the message says so.
+
 ## Path to a single engine
 
 The [transition plan](https://github.com/star-boy-95/opengams/issues/184)
-keeps Rust optional in 0.7.0. Before switching the default, account for
-every public difference, maintain zero wrong solve claims and keep all
-four integrated MANAGE invocations equal. An independent review and
-feedback from users running the optional engine are separate release
-conditions. No default changes here. New features wait until after 0.7.0.
+made Rust the default in 0.8.0. Python still runs a program that names SCIP,
+GLPK, Bonmin or a solver added in Python, and any program on a computer
+without a Rust package. Before Python can go, account for every public
+difference and keep zero wrong solve claims.
 
 [Fallback causes](PARITY.md#fallback-causes) counts the first obstacle in
 each replay and gives a recommendation. Prioritize a correct solver
@@ -416,9 +558,9 @@ Python 0.6.4 pending review after 0.7.0.
   condition can observe the distinction. The project's feature notes
   report the same behavior for 55.2. Check that evidence before changing it.
 
-## Left for 0.8.0
+## Left for a later release
 
-The scope of 0.7.0 was frozen on 30 December 2026. Not in it:
+New features and speed are frozen for 0.8.0. Not in it:
 
 - The rounding check of a local optimum (`proof/quadratic/effect.rs`) also
   accepts very small boxes. Shrink the limit with the box or bound the error

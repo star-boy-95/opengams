@@ -51,6 +51,12 @@ jobs:
           python-version: "3.12"
       - name: Install GLPK CLI (glpsol)
         run: sudo apt-get update -qq && sudo apt-get install -y -qq glpk-utils
+      - name: Install the package without an engine
+        # opengams depends on opengams-fast of the same version, which is not on PyPI before the release.
+        # Named here, it also stays in place later: these jobs test the Python engine
+        run: |
+          python packages/opengams-fast/without_engine.py "$RUNNER_TEMP/fast"
+          pip install --no-deps "$RUNNER_TEMP"/fast/*.whl
       - name: Install package with optional solver and Excel backends
         # pandas is for gams.transfer in embedded Python, which also works without it
         run: pip install -e ".[solvers,scip,clarabel,excel]" pandas
@@ -97,6 +103,12 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+      - name: Install the package without an engine
+        # opengams depends on opengams-fast of the same version, which is not on PyPI before the release.
+        # Named here, it also stays in place later: these jobs test the Python engine
+        run: |
+          python packages/opengams-fast/without_engine.py "$RUNNER_TEMP/fast"
+          pip install --no-deps "$RUNNER_TEMP"/fast/*.whl
       - name: Install IPOPT, cyipopt, and the package
         run: |
           apt-get update -qq && apt-get install -y -qq coinor-libipopt-dev pkg-config
@@ -204,13 +216,15 @@ jobs:
               print(f"wheel OK: {wheels[0]} contains {sorted(expected)} in dist-info/licenses/")
           PY
       - name: Smoke-test wheel and sdist installs in fresh virtual environments
+        # The package without an engine, as opengams-fast of this version is not on PyPI before the release
         run: |
+          python packages/opengams-fast/without_engine.py "$RUNNER_TEMP/fast"
           python -m venv .venv-wheel
-          .venv-wheel/bin/pip install dist/*.whl
+          .venv-wheel/bin/pip install dist/*.whl "$RUNNER_TEMP"/fast/*.whl
           .venv-wheel/bin/python -c "import opengams; print(opengams.__version__)"
           .venv-wheel/bin/opengams solvers
 
           python -m venv .venv-sdist
-          .venv-sdist/bin/pip install dist/*.tar.gz
+          .venv-sdist/bin/pip install dist/*.tar.gz "$RUNNER_TEMP"/fast/*.whl
           .venv-sdist/bin/python -c "import opengams; print(opengams.__version__)"
           .venv-sdist/bin/opengams solvers

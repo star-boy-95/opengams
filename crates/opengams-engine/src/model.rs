@@ -1,11 +1,16 @@
 //! Model lists are resolved where they are declared. In particular "all"
 //! cannot include equations introduced later.
 #[cfg(feature = "native")]
+mod annual;
+mod branches;
+#[cfg(feature = "native")]
 mod prices;
-mod selection;
+pub(crate) mod selection;
 use crate::arithmetic::number;
 use crate::ast::*;
 use crate::error::{Diagnostic, Result};
+use crate::fields::MARGINAL;
+use crate::guard;
 use crate::runtime::Runtime;
 use crate::source::Mode;
 pub(crate) use selection::Solver;
@@ -30,7 +35,7 @@ impl Pair {
     }
 }
 
-#[derive(Default, Debug)]
+#[derive(Clone, Default, Debug)]
 pub struct Model {
     pub description: String,
     pub equations: Vec<String>,
@@ -41,16 +46,18 @@ pub struct Model {
     pub defined: bool,
 }
 impl Model {
+    /// Measured times, which are not part of the results.
+    pub(crate) fn hidden(result: &str) -> bool {
+        matches!(
+            result,
+            "resusd" | "resgen" | "etsolver" | "etsolve" | "etalg"
+        )
+    }
     pub fn snapshot(&self) -> Value {
         let results: BTreeMap<_, _> = self
             .results
             .iter()
-            .filter(|(k, _)| {
-                !matches!(
-                    k.as_str(),
-                    "resusd" | "resgen" | "etsolver" | "etsolve" | "etalg"
-                )
-            })
+            .filter(|(k, _)| !Self::hidden(k))
             .map(|(k, &v)| (k, number(v)))
             .collect();
         let pairs = self
@@ -343,6 +350,7 @@ impl Runtime<'_> {
             ));
         }
         if result_attr(attr) {
+            self.results_read.borrow_mut().insert(name.clone());
             if let Some(v) = self.pending_model(r, model)? {
                 return Ok(v);
             }
@@ -396,13 +404,27 @@ impl Runtime<'_> {
             ("cutoff", "no part of the search is left out"),
             ("defpoint", "solvers start from the current levels"),
             ("prioropt", "solvers choose the branching order themselves"),
-            ("tolinfeas", "rows without variables may be off by 1e-6"),
+            (
+                "tolinfeas",
+                "a row without variables may be off by 1e-6 at most",
+            ),
             ("tolproj", "levels are stored as the solver returns them"),
             ("tryint", "solvers start from the current levels"),
         ] {
-            if option(attr) != 0. {
+            // Below the 1e-6 it decides which rows are named.
+            if option(attr) > if attr == "tolinfeas" { 1e-6 } else { 0. } {
                 notices.push(format!("{name}.{attr} has no effect: {reason}"));
             }
+        }
+        if let Some((count, first, off)) = &p.off {
+            let more = match count - 1 {
+                0 => String::new(),
+                1 => " and one more equation".into(),
+                n => format!(" and {n} more equations"),
+            };
+            notices.push(format!(
+                "In {first}{more} no variable is left, and the sides differ by {off:.1e}. GAMS stops here: \"Equation infeasible due to rhs value\". Correct the data, or set {name}.tolInfeas, which can be 1e-6 at most in OpenGAMS"
+            ));
         }
         for message in notices {
             self.notice(message);
@@ -410,13 +432,21 @@ impl Runtime<'_> {
     }
 
     pub fn solve(&mut self, stmt: &Solve) -> Result<()> {
-        if self.before.is_none() && self.options.output != crate::Output::Summary {
+        // Only tools that compare runs read the state before the first solve.
+        let wanted = self.options.output != crate::Output::Summary && !self.options.packed;
+        if wanted && self.before.is_none() {
             self.before = Some(self.snapshot());
         }
         self.system.check(stmt.line)?;
         let start = self.system.elapsed();
-        let (mut p, constants) = crate::generate::generate(self, stmt)?;
-        let ready = self.system.elapsed();
+        let (mut p, constants, branches) =
+            crate::generate::generate_at(self, stmt, Default::default())?;
+        self.check_call(&p, stmt.line)?;
+        let generated = self.system.elapsed() - start;
+        let started = crate::clock::Instant::now();
+        if let Some(format) = self.options.export {
+            self.exported = Some(self.model_text(format, stmt, &p));
+        }
         if crate::grid::ignore_fixed(&p) {
             self.notice(format!(
                 "{}.holdFixed is ignored by asynchronous solves (see option holdFixedAsync)",
@@ -424,8 +454,17 @@ impl Runtime<'_> {
             ));
         }
         self.solve_notices(&stmt.name, &p);
+        p.known = self.known(stmt, &p);
+        let ask = self.options.callbacks.solve && !self.check_only;
         let link = p.options.get("solvelink").copied().unwrap_or(2.) as u8;
         let solver = self.select_solver(stmt);
+        let asynchronous = !self.check_only && crate::grid::asynchronous(link);
+        if !p.branches.is_empty() && (self.options.export.is_some() || ask || asynchronous) {
+            return Err(Diagnostic::eval(
+                stmt.line,
+                "ifthen with variables in its condition works only with the solvers of OpenGAMS and with solveLink 0, 1, 2 or 5, not with an export, a solve_callback or a solve in the background. Use min, max or abs where possible",
+            ));
+        }
         let sequence = self
             .models
             .list
@@ -434,8 +473,7 @@ impl Runtime<'_> {
             .copied()
             .unwrap_or_default()
             + 1.;
-        let generated = ready - start;
-        if !self.options.check_only && crate::grid::asynchronous(link) {
+        if asynchronous {
             let task = crate::grid::Task {
                 s: stmt.clone(),
                 p,
@@ -444,16 +482,83 @@ impl Runtime<'_> {
                 generated,
                 sequence,
             };
+            self.note_solve(stmt, task.solver.requested(), true);
             return self.submit(task, link);
         }
-        let result = if self.options.check_only {
-            crate::results::Solution::checked_model()
+        let mut observed = [generated, 0.];
+        if !ask && !self.check_only {
+            self.note_solve(stmt, solver.requested(), false);
+        }
+        let (result, p) = if ask {
+            let (result, time) = self.ask_solution(stmt, &p, solver.requested())?;
+            observed[1] = time;
+            (result, p)
+        } else if self.check_only {
+            (crate::results::Solution::checked_model(), p)
         } else {
-            solver.solve(stmt, &mut p, &constants)?
+            let solved = self.solve_here(stmt, p, constants, branches, &solver, started);
+            self.note_end();
+            solved?
         };
-        let observed = [generated, self.system.elapsed() - ready];
+        if !ask {
+            observed[1] = started.elapsed().as_secs_f64();
+        }
         self.submitted(stmt, 0., sequence)?;
         self.accept(stmt, &p, &result, observed, true, sequence)
+    }
+
+    /// The equations that did not hold after the last solve of this
+    /// complementarity problem, and whose columns still start at the bound.
+    fn known(&self, stmt: &Solve, p: &crate::generate::Problem) -> Vec<usize> {
+        let model = self.models.list.get(&stmt.name);
+        let count = model.and_then(|m| m.results.get("numredef"));
+        if stmt.kind != "mcp" || count.is_none_or(|&n| n == 0.) {
+            return Vec::new();
+        }
+        let open = |r: &crate::generate::Row| {
+            r.pair.is_some_and(|j| {
+                let v = &p.cols[j];
+                let bound = v.initial == v.lo || v.initial == v.up;
+                let slack = || self.vars.get(&v.name).map(|f| f.get(MARGINAL, &v.key));
+                v.lo != v.up && bound && slack().is_some_and(|m| m.abs() > 1e-6)
+            })
+        };
+        let rows = p.rows.iter().enumerate();
+        rows.filter(|(_, r)| r.sense == "e" && open(r))
+            .map(|(i, _)| i)
+            .collect()
+    }
+
+    /// Solve while the program waits. It `started` when the model was ready.
+    fn solve_here(
+        &self,
+        stmt: &Solve,
+        p: crate::generate::Problem,
+        constants: crate::proof::Decisions,
+        branches: crate::generate::branches::Branches,
+        solver: &Solver,
+        started: crate::clock::Instant,
+    ) -> Result<(crate::results::Solution, crate::generate::Problem)> {
+        let Some((result, p, constants)) = guard::solve(solver, stmt, p, constants) else {
+            // The other thread keeps its model. This is the same one.
+            let (p, ..) = crate::generate::generate_at(self, stmt, Default::default())?;
+            return Ok((guard::stopped(solver, &p), p));
+        };
+        let result = result?;
+        #[cfg(feature = "native")]
+        let result = if self.options.annual_retry {
+            let spent = started.elapsed().as_secs_f64();
+            self.last_attempt(stmt, &p, solver, &constants, result, spent)?
+        } else {
+            result
+        };
+        #[cfg(not(feature = "native"))]
+        let _ = (constants, started);
+        if p.branches.is_empty() {
+            Ok((result, p))
+        } else {
+            self.settle(stmt, p, branches, solver, result)
+        }
     }
 
     pub(crate) fn submitted(&mut self, stmt: &Solve, handle: f64, sequence: f64) -> Result<()> {
@@ -476,6 +581,51 @@ impl Solver {
         requested: &str,
         stand_in: bool,
     ) -> Result<crate::results::Solution> {
+        #[cfg(feature = "native")]
+        let started = crate::clock::Instant::now();
+        let result = self.search(stmt, p, requested, stand_in)?;
+        #[cfg(feature = "native")]
+        let result = {
+            let first = f64::from(result.iterations);
+            // A stand-in for a solver that is not there is our own choice.
+            let named = requested != "auto" && !stand_in;
+            // A second search gets what the first left of the limits.
+            let rest = |q: &crate::generate::Problem| {
+                let mut q = q.clone();
+                let used = [
+                    ("reslim", started.elapsed().as_secs_f64()),
+                    ("iterlim", first),
+                ];
+                for (name, used) in used {
+                    if let Some(limit) = q.options.get_mut(name) {
+                        *limit -= used;
+                        if *limit < 1. {
+                            return None;
+                        }
+                    }
+                }
+                Some(q)
+            };
+            let again = |q: &crate::generate::Problem| {
+                self.search(stmt, &rest(q)?, requested, stand_in).ok()
+            };
+            let until = crate::nonlinear::level::Deadline::new(p, started);
+            let result = crate::nonlinear::level::settled(p, stmt, result, named, (&again, until));
+            let result = crate::nonlinear::redefined::settled(p, stmt, result, &rest);
+            let limit = p.options.get("reslim").copied().unwrap_or(60.);
+            let left = limit - started.elapsed().as_secs_f64();
+            crate::nonlinear::drifted::settled(p, stmt, result, left)
+        };
+        Ok(result)
+    }
+
+    fn search(
+        &self,
+        stmt: &Solve,
+        p: &crate::generate::Problem,
+        requested: &str,
+        stand_in: bool,
+    ) -> Result<crate::results::Solution> {
         #[cfg(not(feature = "native"))]
         let _ = (p, self.targets, stand_in);
         #[cfg(feature = "native")]
@@ -490,6 +640,18 @@ impl Solver {
                     && !opengams_native::nonlinear::available())
         {
             return crate::nonlinear::square::builtin(p, stmt, None);
+        }
+        #[cfg(feature = "native")]
+        if requested == "clarabel" && stmt.kind == "qcp" {
+            return crate::conic::solve(p, stmt);
+        }
+        // Without IPOPT the built-in solver takes the models it can.
+        #[cfg(feature = "native")]
+        if requested == "auto"
+            && selection::supports("auglag", &stmt.kind)
+            && !opengams_native::nonlinear::available()
+        {
+            return crate::nonlinear::solve_auglag(p, stmt);
         }
         #[cfg(feature = "native")]
         if stmt.kind == "mcp" && matches!(requested, "auto" | "ipopt" | "mcp") {
@@ -511,6 +673,8 @@ impl Solver {
                 } else {
                     crate::nonlinear::Second::Never
                 },
+                self.requested()
+                    .is_some_and(|n| n.eq_ignore_ascii_case("ipopt")),
                 self.targets,
             );
         }
@@ -530,7 +694,10 @@ impl Solver {
             }
             return crate::minlp::solve(p, stmt);
         }
-        if !matches!(requested, "highs" | "scipy" | "simplex" | "bnb" | "auto") {
+        if !matches!(
+            requested,
+            "highs" | "scipy" | "clarabel" | "simplex" | "bnb" | "auto"
+        ) {
             return Err(Diagnostic::missing(
                 stmt.line,
                 format!("requested solver '{requested}'"),

@@ -10,6 +10,7 @@ import time
 import unittest
 from pathlib import Path
 
+from opengams import _backend
 from opengams.api import Container, Equation, Model, Variable
 from opengams.errors import EvaluationError, ModelError, ParseError, SolverError
 from opengams.ir import (
@@ -33,6 +34,7 @@ from opengams.solvers.registry import SolverRegistry
 
 HAS_NUMPY = importlib.util.find_spec("numpy") is not None
 HAS_IPOPT = IPOPTSolver().is_available()
+RUST = _backend.select()[1] is not None  # the engine of GAMSRuntime here
 KIT_DIR = os.environ.get("OPENGAMS_MANAGE_KIT_DIR")
 
 
@@ -783,6 +785,32 @@ class TestIPOPTCertification(unittest.TestCase):
 
 
 @unittest.skipUnless(HAS_IPOPT, "IPOPT not installed")
+class IfthenWithVariables(unittest.TestCase):
+    """The Huber loss of a published GAMS 24 listing (aopt/OptimizationModels, HuberNLP.lst), with other data."""
+
+    SRC = ("Set i /1*12/; Parameter y(i); y(i) = 2 + 0.5*ord(i) + 0.3*sin(7*ord(i)); y('4') = 20; y('9') = -15;\n"
+           "Scalar k /1.5/; Variables loss, e(i), a, b; Positive Variables p(i), q(i); Equations obj, fit(i), conv, split(i);\n"
+           "obj.. loss =e= sum(i, ifthen(abs(e(i)) <= k, sqr(e(i)), 2*k*abs(e(i)) - sqr(k)));\n"
+           "fit(i).. y(i) =e= a + b*ord(i) + e(i);\n"
+           "conv.. loss =e= sum(i, sqr(q(i)) + 2*k*p(i));\n"
+           "split(i).. abs(e(i)) =l= p(i) + q(i);\n"
+           "Model m /obj, fit/, c /conv, fit, split/;\n")
+
+    @unittest.skipUnless(RUST, "new features go into the Rust engine only")
+    def test_huber_regression(self):
+        ctx = run(self.SRC + "Solve m using dnlp min loss; Scalars r, s; r = loss.l; s = m.modelStat;\n"
+                  "Solve c using dnlp min loss; Scalar t; t = loss.l;")
+        r, s, t = (ctx.params[n].get(()) for n in "rst")
+        self.assertEqual(s, 2)
+        self.assertAlmostEqual(r, t, places=4)
+
+    @unittest.skipIf(RUST, "refused only by the Python engine")
+    def test_python_refuses(self):
+        with self.assertRaisesRegex(EvaluationError, "use min, max or abs"):
+            run(self.SRC + "Solve m using dnlp min loss;")
+
+
+@unittest.skipUnless(HAS_IPOPT, "IPOPT not installed")
 class TestIPOPT(unittest.TestCase):
     def test_cns(self):
         ctx = run(SQUARE + "Solve m using CNS; Scalars s, ss, ne, nv, it, sec; ss = m.solvestat; ne = m.numequ; nv = m.numvar; s = m.modelstat; it = m.iterusd; sec = m.resusd;")
@@ -1026,7 +1054,7 @@ class TestIPOPT(unittest.TestCase):
         self.assertAlmostEqual(SolverRegistry().solve(prob, "ipopt").objective_value, 2.0, places=6)
 
     def test_substitution_for_unavailable_solver_is_announced(self):
-        with self.assertLogs("opengams.solvers.registry", "WARNING") as log:
+        with self.assertLogs("opengams", "WARNING") as log:
             ctx = run("option cns = conopt4;" + SQUARE + "Solve m using CNS;")
         self.assertIn("conopt4", log.output[0])
         result = ctx.solves[0].result

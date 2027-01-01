@@ -223,7 +223,7 @@ Both scenarios remove all import tariffs (`tm(i) = 0`), solved inside `Loop(scen
 - **`tar_tax` (revenue-neutral replacement):** government saving stays fixed (`SG.fx = SG0`), and the household income tax rate `ty` is unfixed so it adjusts to replace the lost tariff revenue.
 - **`tar_sav` (fiscal deficit adjustment):** the income tax rate stays fixed (`ty.fx = ty0`), and government saving `SG` is unfixed so it absorbs the revenue shortfall.
 
-Each pass of the loop checks that the model solved (`modelStat = 16`) and that Walras' law holds (`abs(WALRAS.l) <= 1e-7`).
+Each pass of the loop checks that the model solved (`modelStat = 16`) and that Walras' law holds (`abs(WALRAS.l) <= 1e-7`). A scenario without a solution leaves its last point in `.l`, and the next one starts from there: if you add such shocks, set the levels back to the base first, as in `PD.l(i) = PD0(i);`.
 
 ---
 

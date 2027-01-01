@@ -24,6 +24,7 @@ import unittest
 from collections import Counter
 from pathlib import Path
 
+from opengams import _backend, run_gams
 from opengams.cli import build_parser
 
 REPO = Path(__file__).resolve().parent.parent
@@ -118,6 +119,27 @@ class DocExamplesTests(unittest.TestCase):
                             shown = " ".join(output.split())
                             for line in code.splitlines():
                                 self.assertIn(" ".join(line.split()), shown)
+
+    def test_examples_of_the_feature_list(self) -> None:
+        text = (REPO / "docs/FEATURE_SUPPORT.md").read_text(encoding="utf-8")
+        for heading, shown in (("### Levels after a solve", 2.0), ("### Programs that OpenGAMS replaces", 0.5)):
+            if shown == 0.5 and _backend.select()[1] is None:
+                continue  # only the Rust engine inverts a matrix
+            with self.subTest(heading):
+                ctx = run_gams(text.split(heading)[1].split("```gams")[1].split("```")[0])
+                values = ctx.vars["x"].level if shown == 2.0 else ctx.params["inva"].values
+                self.assertEqual(list(values.values()), [shown])
+                if shown == 2.0:
+                    self.assertEqual(ctx.solves[-1].result.model_status, 4)
+                    self.assertEqual(list(ctx.params["nextyear"].values.values()), [6.0])
+
+    def test_the_example_for_a_missing_price(self) -> None:
+        text = (REPO / "docs/FEATURE_SUPPORT.md").read_text(encoding="utf-8")
+        source = text.split("**Missing values in conditions.**")[1].split("```gams")[1].split("```")[0]
+        for price, high in (("NA", 0), ("UNDF", 0), ("0", 0), ("4", 0), ("7", 1)):
+            with self.subTest(price):
+                ctx = run_gams("$onUndf\n" + source.replace("/ NA /", f"/ {price} /"))
+                self.assertEqual(float(ctx.params["high"].values.get((), 0)), high)
 
     def run_command(self, args: list[str], folder: str) -> str:
         target = None

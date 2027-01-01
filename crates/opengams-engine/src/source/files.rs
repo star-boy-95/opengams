@@ -21,15 +21,62 @@ pub(crate) fn set_temporary_folder(path: PathBuf) -> bool {
     TEMPORARY.set(path).is_ok()
 }
 
+pub(crate) fn temporary_folder() -> Option<&'static Path> {
+    TEMPORARY.get().map(PathBuf::as_path)
+}
+
+/// A file of the user is being written. The caller that wants to end this
+/// process creates `stop` in the folder for temporary files and waits until
+/// `writing` is gone. No file is then left half written.
+pub(crate) struct Writing(Option<PathBuf>);
+
+impl Writing {
+    pub(crate) fn start() -> Self {
+        let Some(folder) = temporary_folder() else {
+            return Self(None);
+        };
+        let path = folder.join("writing");
+        let marked = std::fs::File::create(&path).is_ok();
+        // The end can have come in between.
+        if folder.join("stop").exists() {
+            let _ = std::fs::remove_file(&path);
+            loop {
+                std::thread::park();
+            }
+        }
+        Self(marked.then_some(path))
+    }
+}
+
+impl Drop for Writing {
+    fn drop(&mut self) {
+        if let Some(path) = &self.0 {
+            let _ = std::fs::remove_file(path);
+        }
+    }
+}
+
 /// A run owns its implicit scratch directory from the first expansion
 /// through the last executable statement. An explicit scrdir is always
-/// caller-owned. Never reuse a directory that already existed.
+/// caller-owned, and so is the directory that a host keeps for several
+/// programs. Never reuse another directory that already existed.
 #[derive(Debug, Default)]
-pub(crate) struct Scratch(std::cell::OnceCell<PathBuf>);
+pub(crate) struct Scratch {
+    dir: std::cell::OnceCell<PathBuf>,
+    kept: bool,
+}
 
 impl Scratch {
+    /// A directory that stays after the run.
+    pub(crate) fn kept(dir: PathBuf) -> Self {
+        Self {
+            dir: dir.into(),
+            kept: true,
+        }
+    }
+
     pub fn path(&self) -> Option<&Path> {
-        self.0.get().map(PathBuf::as_path)
+        self.dir.get().map(PathBuf::as_path)
     }
 
     pub(crate) fn directory(&self, root: Option<&Path>, line: usize) -> Result<PathBuf> {
@@ -60,7 +107,7 @@ impl Scratch {
             let dir = base.join(format!("opengams-{}-{serial}", process_id()));
             match builder.create(&dir) {
                 Ok(()) => {
-                    let _ = self.0.set(dir.clone());
+                    let _ = self.dir.set(dir.clone());
                     return Ok(dir);
                 }
                 Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
@@ -73,7 +120,9 @@ impl Scratch {
 
 impl Drop for Scratch {
     fn drop(&mut self) {
-        if let Some(path) = self.0.take() {
+        if let Some(path) = self.dir.take()
+            && !self.kept
+        {
             let _ = std::fs::remove_dir_all(path);
         }
     }

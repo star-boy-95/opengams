@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import math
+import operator
 import sys
 from collections import Counter
 from dataclasses import dataclass, field, replace
@@ -12,8 +13,8 @@ from fractions import Fraction
 from functools import cached_property
 from typing import Any, Callable, Container, Iterable, Iterator, Mapping, Optional, Sequence, TypeVar, Union
 
-from opengams.errors import ModelError, OpenGAMSError
-from opengams.lang.ad import NLBinOp, NLConst, NLNode, NLUnaryOp, NLVar, additive_constant, remap_columns
+from opengams.errors import ModelError, NotSupportedError, OpenGAMSError
+from opengams.lang.ad import NLBinOp, NLConst, NLNode, NLUnaryOp, NLVar, additive_constant, remap_columns, shape_of
 from opengams.lang.limits import has_limit
 from opengams.lang.precise import Interval, absent_bounds, affine_intervals, loses_constants, middle, precise_gradient, precise_interval, precise_row, seen_slopes
 
@@ -166,6 +167,27 @@ class EquationIR:
     exact: Optional[Callable[[], Any]] = field(default=None, repr=False, compare=False)
     # GAMS collects additive constants on the right, including terms scaled by constants.
     level_shift: float = 0.0
+    # The row that belongs to ``exact``: right side, coefficients, and the shape of the expression or a function that builds it again
+    made: Any = field(default=None, repr=False, compare=False)
+
+    def finish(self, expression: Any = None) -> EquationIR:
+        """Note the row as it is now. Whoever changes it later means the changed one, not ``exact``."""
+        self.made = self.rhs, tuple(self.linear_coeffs.items()), expression or shape_of(self.nl_node)
+        return self
+
+    def evaluates_itself(self) -> bool:
+        """Whether the values of the row come from its coefficients or expression, and not from a function of the caller."""
+        return self.nl_eval is None or (
+            getattr(self.nl_eval, "__self__", None) is self.nl_node and getattr(self.nl_eval, "__func__", None) is NLNode.eval_and_grad)
+
+    def is_as_made(self) -> bool:
+        """Whether nobody has changed the row since ``finish``."""
+        if self.made is None or not self.evaluates_itself():
+            return False
+        rhs, terms, shape = self.made
+        if (rhs, terms) != (self.rhs, tuple(self.linear_coeffs.items())):
+            return False
+        return (shape_of(shape()) if callable(shape) else shape) == shape_of(self.nl_node)
 
     @cached_property
     def solver_shift(self) -> float:
@@ -266,9 +288,13 @@ class OptimizationProblem:
     variables: list[VariableIR] = field(default_factory=list)
     equations: list[EquationIR] = field(default_factory=list)
     options: dict[str, object] = field(default_factory=dict)
+    held: dict[tuple[str, tuple[str, ...]], float] = field(default_factory=dict)  # variables that holdfixed made constants
     # Equations left out because all their variables are fixed, although it is not clear whether they hold
     undecided: list[str] = field(default_factory=list)
+    missed: list[tuple[float, str]] = field(default_factory=list)  # those of them that are off as computed, and by how much
     doubtful: list[str] = field(default_factory=list)  # equations whose rows depend on a condition that floats may get wrong
+    # Whether an ``ifthen`` with variables in its condition is only here with one branch: no solver may get such a model
+    one_branch: bool = False
     # Reporting order only. Solvers can pair the remaining free columns in any order.
     mcp_columns: list[int] = field(default_factory=list)
 
@@ -330,6 +356,7 @@ class SolveResult:
     message: str = ""
     degenerate: bool = False  # a local optimum with directions of no clear curvature, along which descent was only sampled
     rejected: bool = False  # a descent check ruled this point out, even if another check is inconclusive
+    redefined: list[int] = field(default_factory=list)  # rows of an MCP that do not hold, because the variable is at a bound
 
     @property
     def is_optimal(self) -> bool:
@@ -351,12 +378,39 @@ class SolveResult:
         ) and bool(self.primal)
 
 
+def redefined_rows(problem: OptimizationProblem, result: SolveResult) -> list[int]:
+    """Rows of a solved MCP that hold as complementarity, but not as the =e=, =g= or =l= they are written with."""
+    if problem.problem_type != ProblemType.MCP or not result.has_feasible_solution:
+        return []
+    out = []
+    for eq in problem.equations:
+        if eq.pair_col >= 0:
+            slack = result.reduced_costs[eq.pair_col]
+            if {EqSense.EQ: abs(slack), EqSense.GE: -slack, EqSense.LE: slack}.get(eq.sense, 0) > 1e-6:
+                out.append(eq.row)
+    return out
+
+
 def is_finite(x: float) -> bool:
     return math.isfinite(x)
 
 
+def check_complete(problem: OptimizationProblem) -> None:
+    if problem.one_branch:
+        raise NotSupportedError(
+            f"Model {problem.model_name} has an ifthen with variables in its condition. This problem holds only the branch for the starting "
+            "levels, so it cannot be solved or exported on its own. Run the GAMS program instead, or use min, max or abs where possible")
+
+
+def as_given(problem: OptimizationProblem) -> OptimizationProblem:
+    """The problem without the exact form of every row that is not provably as it was made: then only the finished row counts."""
+    rows = [eq if eq.exact is None or eq.is_as_made() else replace(eq, exact=None) for eq in problem.equations]
+    return problem if all(map(operator.is_, rows, problem.equations)) else replace(problem, equations=rows)
+
+
 def validate_problem(problem: OptimizationProblem) -> None:
     """Centralized pre-solve model validation shared by GAMS runtime and Python API."""
+    check_complete(problem)
     ptype = problem.problem_type
 
     if ptype not in SUPPORTED_PROBLEM_TYPES:
@@ -451,7 +505,7 @@ def match_pairs(
                 + ", ".join(v.full_name for v in unfixed))
         if found:
             eq.pair_col = (unfixed or found)[0].col
-        elif any(is_fixed(name, eq.indices) for name in names):
+        elif any([is_fixed(name, eq.indices) for name in names]):
             continue
         elif names:
             unmatched.append(f"{eq.full_name} with {' | '.join(names)}")
@@ -1349,6 +1403,114 @@ def _largest_term(eq: EquationIR, grad: Mapping[int, float], x: Sequence[float])
     return max(terms)
 
 
+def _row_tolerance(
+    problem: OptimizationProblem, eq: EquationIR, x: Sequence[float], res: float, grad: Mapping[int, float], tol: float,
+) -> tuple[float, float, float]:
+    """What a residual may be, also divided by the largest coefficient of the row, and that coefficient."""
+    # Use ONLY variables present in THIS row for magnitude scaling (never global max_abs_x!),
+    # so unrelated large variables or zeroed Big-M columns cannot mask real row violations.
+    terms = eq.linear_coeffs if eq.is_linear and eq.linear_coeffs else grad
+    row_norm = max((abs(g) for g in terms.values()), default=1.0)
+    row_max_ax = max((abs(g * x[col]) for col, g in terms.items()), default=0.0)
+    row_max_x = max((abs(x[col]) for col in terms), default=1.0)
+    excused = 0.0
+    for col, g in terms.items():
+        v = problem.variables[col]
+        if not (problem.problem_type in DISCRETE_TYPES and v.var_type in (VarType.BINARY, VarType.INTEGER)):
+            room = x[col] - v.lower if (g > 0.0) == (res > 0.0) else v.upper - x[col]
+            excused += abs(g) * max(0.0, min(room, 1e-9 * abs(x[col])))
+    return (
+        max(tol, min(excused, 1e-9 * max(abs(eq.rhs), row_max_ax))),
+        max(tol, min(excused / (row_norm or 1.0), 1e-9 * max(1.0, row_max_x))),
+        row_norm,
+    )
+
+
+def unmet(problem: OptimizationProblem, x: Sequence[float]) -> Optional[str]:
+    """What a point violates most, in words; None if it satisfies the model within the tolerance.
+
+    The equations as written decide, and floats only where an interval does not settle them. What the last digit of a
+    variable explains is no violation of an MCP or CNS.
+    """
+    if len(x) != problem.num_vars or not all(map(math.isfinite, x)):
+        return "the solver returned no point"
+    if problem.missed:  # such a row has left the model, so nothing at the point can show that
+        off, name = max(problem.missed)
+        return f"the point violates {name} by {off:.3e}"
+    if problem.problem_type in NO_OBJECTIVE_TYPES:
+        # A row that a fixed variable obviates needs no value.
+        rows = (eq for eq in problem.equations if eq.pair_col < 0
+                or problem.variables[eq.pair_col].lower != problem.variables[eq.pair_col].upper)
+        if missing := next((eq for eq in rows if not is_defined(eq, x)), None):
+            return f"{missing.full_name} is not defined at the point"
+        failures = complementarity_failures(problem, x)
+        if failures is None:
+            return None
+        amount, text = max(failures, default=(0.0, ""))
+        if amount <= STRICT_TOLERANCE or solves_mcp(problem, x, last_digit=True):
+            # No interval may settle a row without free variables. Then floats decide, as in other models.
+            fixed = (eq for eq in problem.equations if eq.pair_col < 0 and _is_constant(eq, problem.variables))
+            off, name = max(((_missed(problem, eq, x), eq.full_name) for eq in fixed), default=(0.0, ""))
+            return f"the point violates {name} by {off:.3e}" if off > 0.0 else None
+        return text
+    worst = 0.0, ""
+    for eq in problem.equations:
+        amount = _missed(problem, eq, x)
+        if amount > worst[0]:
+            worst = amount, eq.full_name
+    if worst[0] == INF:
+        return f"{worst[1]} is not defined at the point"
+    if worst[1]:
+        return f"the point violates {worst[1]} by {worst[0]:.3e}"
+    for v in problem.variables:
+        value = x[v.col]
+        limit = min(max(value, v.lower), v.upper)
+        if abs(value - limit) > max(STRICT_TOLERANCE, 1e-9 * max(abs(value), abs(limit))):
+            return f"{v.full_name} is outside its bounds at the point"
+        if (problem.problem_type in DISCRETE_TYPES and v.var_type in (VarType.BINARY, VarType.INTEGER)
+                and abs(value - round(value)) > STRICT_TOLERANCE):
+            return f"{v.full_name} is not an integer at the point"
+    return None
+
+
+def _missed(problem: OptimizationProblem, eq: EquationIR, x: Sequence[float]) -> float:
+    """By how much a row is off, 0 within its tolerance and infinite if it has no value."""
+    if eq.sense == EqSense.FREE:
+        return 0.0
+    grad: Mapping[int, float] = {}
+    seen: Optional[float]
+    try:
+        seen, grad = eq.eval_residual(x)  # type: ignore[arg-type]
+    except (OpenGAMSError, ArithmeticError, ValueError):
+        try:  # such as sqrt(0), which has a value but no derivative
+            seen = eq.nl_node.value_at(x) if eq.nl_node is not None else None
+        except (OpenGAMSError, ArithmeticError, ValueError):
+            seen = None
+    if seen is not None and not math.isfinite(seen):
+        seen = None
+    try:
+        low, high = residual_interval(eq, x)
+    except (OpenGAMSError, ArithmeticError, ValueError):
+        low, high = -INF, INF
+
+    def off(value: float) -> float:
+        amount = abs(value) if eq.sense == EqSense.EQ else value if eq.sense == EqSense.LE else -value
+        if amount <= STRICT_TOLERANCE:
+            return 0.0
+        absolute, scaled, norm = _row_tolerance(problem, eq, x, value, grad, STRICT_TOLERANCE)
+        allowed = min(absolute, scaled * norm) if 0.0 < norm < 1.0 else absolute
+        return amount if amount > max(STRICT_TOLERANCE, allowed) else 0.0
+
+    nearest = low if low > 0.0 else high if high < 0.0 else 0.0
+    if amount := off(nearest):
+        return amount
+    if not (off(low) or off(high)):
+        return 0.0
+    if seen is not None:
+        return off(seen)
+    return 0.0 if math.isfinite(low) and math.isfinite(high) else INF
+
+
 def verify_primal_feasibility(
     problem: OptimizationProblem,
     x: list[float],
@@ -1438,30 +1600,8 @@ def verify_primal_feasibility(
         else:
             viol = 0.0
 
-        # Use ONLY variables present in THIS row for magnitude scaling (never global max_abs_x!),
-        # so unrelated large variables or zeroed Big-M columns cannot mask real row violations.
-        if eq.is_linear and eq.linear_coeffs:
-            row_norm = max(abs(c) for c in eq.linear_coeffs.values())
-            row_max_ax = max((abs(c * x[col]) for col, c in eq.linear_coeffs.items()), default=0.0)
-            row_max_x = max((abs(x[col]) for col in eq.linear_coeffs), default=1.0)
-        elif grad:
-            row_norm = max(abs(g) for g in grad.values())
-            row_max_ax = max((abs(g * x[col]) for col, g in grad.items()), default=0.0)
-            row_max_x = max((abs(x[col]) for col in grad), default=1.0)
-        else:
-            row_norm = 1.0
-            row_max_ax = 0.0
-            row_max_x = 1.0
-
-        excused = 0.0
-        for col, g in (eq.linear_coeffs if eq.is_linear and eq.linear_coeffs else grad).items():
-            v = problem.variables[col]
-            if not (discrete and v.var_type in (VarType.BINARY, VarType.INTEGER)):
-                room = x[col] - v.lower if (g > 0.0) == (res > 0.0) else v.upper - x[col]
-                excused += abs(g) * max(0.0, min(room, 1e-9 * abs(x[col])))
-        abs_tol = max(feas_tol, min(excused, 1e-9 * max(abs(eq.rhs), row_max_ax)))
+        abs_tol, norm_tol, row_norm = _row_tolerance(problem, eq, x, res, grad, feas_tol)
         norm_viol = (viol / row_norm) if row_norm > 0.0 else viol
-        norm_tol = max(feas_tol, min(excused / (row_norm or 1.0), 1e-9 * max(1.0, row_max_x)))
         is_violated = (viol > abs_tol) or (row_norm > 0.0 and row_norm < 1.0 and norm_viol > norm_tol)
         if viol > STRICT_TOLERANCE and _is_constant(eq, problem.variables):
             # No solver can repair such a row, so a tolerance relative to its terms would only hide that it is wrong

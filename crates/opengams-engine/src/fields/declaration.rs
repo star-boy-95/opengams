@@ -1,31 +1,81 @@
 //! Variables and equations share attribute records, but equation bounds
 //! acquire their defaults only when the relation is defined.
-use super::{Fields, LEVEL, LOWER, NAMES, SCALE, UPPER};
-use crate::ast::{Declaration, Label, Record, SymbolKind};
+use super::{Fields, LEVEL, LOWER, MARGINAL, NAMES, SCALE, UPPER};
+use crate::ast::{Declaration, Key, Record, SymbolKind};
 use crate::error::{Diagnostic, Result};
 use crate::runtime::Runtime;
 
 impl Fields {
-    pub(crate) fn drop_keys(&mut self, keys: &std::collections::HashSet<crate::ast::Key>) {
+    pub(crate) fn drop_keys(&mut self, keys: &std::collections::HashSet<Key>) {
         for field in &mut self.values {
             field.retain(|k, _| !keys.contains(k));
         }
         self.equation_data.retain(|k, _| !keys.contains(k));
         self.loaded.retain(|k| !keys.contains(k));
+        self.solved.retain(|k| !keys.contains(k));
+        for assigned in &mut self.assigned {
+            for key in keys {
+                assigned.remove(key);
+            }
+        }
         self.explicit_bounds.retain(|(_, k)| !keys.contains(k));
     }
     pub fn define_equation(&mut self, relation: &str) {
         for (index, key) in std::mem::take(&mut self.explicit_bounds) {
             self.values[index].entry(key).or_insert(0.);
         }
+        let old = self.defaults;
         self.set_type(relation);
+        // An earlier program assigned the old default, which left no record.
+        for index in [LOWER, UPPER] {
+            let assigned = &self.assigned[index];
+            let (rest, other) = (assigned.rest(), self.defaults[index]);
+            if other.to_bits() == old[index].to_bits() {
+                continue;
+            }
+            for key in assigned.listed() {
+                let x = if rest { other } else { old[index] };
+                self.values[index].entry(key.clone()).or_insert(x);
+            }
+            if rest {
+                self.defaults[index] = old[index];
+            }
+        }
     }
-    pub(super) fn check_scale(&self, name: &str, key: &[Label], x: f64, line: usize) -> Result<()> {
-        if self.discrete() && (x == f64::INFINITY || self.get(SCALE, key) == f64::INFINITY) {
+    /// Note the result of a solve.
+    pub(crate) fn solve(&mut self, key: &Key) {
+        if !self.solved.contains(key) {
+            self.solved.insert(key.clone());
+        }
+    }
+    /// Note the records that a program reads from a file while it runs.
+    pub(crate) fn load(&mut self, symbol: &crate::gdx::Symbol, replace: bool, point: bool) {
+        if replace && !point {
+            self.loaded.clear();
+        }
+        for (key, _) in &symbol.records {
+            if point {
+                self.assigned[LEVEL].add(key);
+                self.assigned[MARGINAL].add(key);
+            } else {
+                self.loaded.insert(key.clone());
+            }
+        }
+    }
+    /// Whether a record of an equation comes from a file, a solve or an
+    /// assignment, all of which count more than the data of a declaration.
+    fn has_result(&self, index: usize, key: &Key) -> bool {
+        self.loaded.contains(key)
+            || index != SCALE && self.solved.contains(key)
+            || self.assigned[index].contains(key)
+    }
+    /// A scale factor would become a priority, since both share one place.
+    pub(super) fn check_scale(&self, name: &str, line: usize) -> Result<()> {
+        if self.discrete() {
             return Err(Diagnostic::eval(
                 line,
                 format!(
-                    "{name}.scale: a binary or integer variable has no scale factor, and .prior = inf, which shares its place, relaxes it. Use .prior"
+                    "{name}.scale: a binary or integer variable has no scale factor. Use .prior for its branching priority"
                 ),
             ));
         }
@@ -62,13 +112,10 @@ impl Fields {
         }
     }
     fn store(&mut self, name: &str, r: &Record) -> Result<()> {
-        if r.text == "scale" {
-            self.check_scale(name, &r.key, r.value, r.line)?;
-        }
         if let Some(i) = self.which(name, &r.text, r.line)? {
             if self.equation {
                 self.equation_data.entry(r.key.clone()).or_default()[i] = Some(r.value);
-                if self.loaded.contains(&r.key) {
+                if self.has_result(i, &r.key) {
                     return Ok(());
                 }
             }
@@ -205,10 +252,8 @@ impl Runtime<'_> {
         if !f.equation && !item.subtype.is_empty() {
             let was_discrete = f.discrete();
             f.set_type(&item.subtype);
-            if f.discrete() && !was_discrete {
-                for (key, x) in &f.values[SCALE] {
-                    f.check_scale(name, key, *x, item.line)?;
-                }
+            if !was_discrete && !f.values[SCALE].is_empty() {
+                f.check_scale(name, item.line)?;
             }
         }
         if !data.is_empty() {
@@ -230,7 +275,11 @@ impl Runtime<'_> {
             f.equation_data.clear();
             for index in 0..NAMES.len() {
                 if f.equation {
-                    f.values[index].retain(|k, _| f.loaded.contains(k));
+                    let gone = f.values[index].keys();
+                    let gone: Vec<_> = gone.filter(|k| !f.has_result(index, k)).cloned().collect();
+                    for key in &gone {
+                        f.reset(index, key);
+                    }
                 } else {
                     f.clear(index);
                 }

@@ -107,10 +107,14 @@ class DoctorReport:
         core_badge = "READY" if self.ok else "NOT READY"
         manage_badge = "READY" if self.ready_for_manage else "NOT READY"
 
+        missing = [c.name for c in self.checks if c.name in ("ipopt", "openpyxl") and c.status != "ok"]
+        advice = (f'CGE with Excel needs {", ".join(missing)}. Run pip install "opengams[ipopt,excel]"'
+                  if missing else "")
         lines = [
             f"OpenGAMS Doctor (v{og_ver})",
             f"Platform: {sys_name} ({arch}) | Python {py_ver}",
             f"Status: {core_badge} | MANAGE workflows: {manage_badge} | Elapsed: {self.elapsed_seconds:.3f}s",
+            *([advice] if advice else []),
             "",
         ]
         tag_map = {"ok": "[OK]  ", "warn": "[WARN]", "fail": "[FAIL]"}
@@ -422,34 +426,35 @@ def _check_engine() -> CheckResult:
         mode = _backend.choice()
     except OpenGAMSError as exc:
         return CheckResult("engine", "fail", str(exc), fix="Set OPENGAMS_BACKEND=python")
-    try:
-        engine, reason = _backend.load(), ""
-    except (ImportError, OSError) as exc:
-        engine, reason = None, str(exc)
-        if isinstance(exc, ModuleNotFoundError) and exc.name == "opengams_fast":
-            reason = "opengams-fast is not installed"
     install = f"pip install opengams-fast=={__version__}"
+    try:
+        engine, reason, absent = _backend.load(), "", False
+    except (ImportError, OSError) as exc:
+        engine, reason, absent = None, str(exc), _backend.absent(exc)
+        if absent and not _backend.without_engine(reason):
+            reason = f"opengams-fast, the faster Rust engine, is not installed. {install} adds it"
     python = f"Engine: Python {__version__}"
     if mode == "python":
-        detail = f"Optional Rust engine is not active ({reason})"
+        detail = "OPENGAMS_BACKEND=python: every program runs in the Python engine"
         if engine:
-            detail = f"Rust {engine.__version__} is installed. Set OPENGAMS_BACKEND=auto to use it"
+            detail += f". Clear it to use Rust {engine.__version__}, which is installed"
         return CheckResult("engine", "ok", python, detail)
     if engine is None and mode == "auto":
+        if absent and not _backend.chosen():
+            return CheckResult("engine", "ok", python, reason)
         return CheckResult(
-            "engine", "warn", python,
-            f"OPENGAMS_BACKEND=auto, but the Rust engine cannot be used: {reason}",
-            f"{install}, or set OPENGAMS_BACKEND=python",
+            "engine", "warn", python, f"The Rust engine cannot be used: {reason}",
+            _backend.advice(reason),
         )
     if engine is None:
         return CheckResult(
             "engine", "fail", "OPENGAMS_BACKEND=rust, but the Rust engine cannot be used",
-            reason, f"{install}, or set OPENGAMS_BACKEND=python",
+            reason, _backend.advice(reason),
         )
     limit = _backend.verification_limit(engine)
     detail = "OPENGAMS_BACKEND=rust: programs that Rust cannot run stop with an error"
     if mode == "auto":
-        detail = "OPENGAMS_BACKEND=auto: programs that Rust cannot run use Python, and a message says why"
+        detail = "Programs that Rust cannot run use Python, and a message says why"
     return CheckResult("engine", "warn" if limit else "ok", f"Engine: Rust {engine.__version__}", limit or detail)
 
 
@@ -752,11 +757,11 @@ def _check_write_permission(target_dir: Path, *, active_probe: bool) -> CheckRes
 
 def _check_smoke_lp() -> CheckResult:
     from opengams.ir import ModelStatus, verify_primal_feasibility
-    from opengams.lang.runtime import GAMSRuntime
+    from opengams.lang.session import Runtime
 
     t0 = time.perf_counter()
     try:
-        rt = GAMSRuntime(forced_solver="simplex", allow_file_io=False, allow_exec=False)
+        rt = Runtime(forced_solver="simplex", allow_file_io=False, allow_exec=False)
         ctx = rt.run_source(_SMOKE_LP_SOURCE)
         if not ctx.solves:
             return CheckResult(
@@ -809,11 +814,11 @@ def _check_smoke_lp() -> CheckResult:
 
 def _check_smoke_ipopt() -> CheckResult:
     from opengams.ir import ModelStatus, verify_primal_feasibility
-    from opengams.lang.runtime import GAMSRuntime
+    from opengams.lang.session import Runtime
 
     t0 = time.perf_counter()
     try:
-        rt = GAMSRuntime(forced_solver="ipopt", allow_file_io=False, allow_exec=False)
+        rt = Runtime(forced_solver="ipopt", allow_file_io=False, allow_exec=False)
         ctx = rt.run_source(_SMOKE_NLP_SOURCE)
         if not ctx.solves:
             return CheckResult(

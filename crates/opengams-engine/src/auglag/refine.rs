@@ -194,7 +194,7 @@ impl Refinement<'_> {
         } else {
             let mut scaled = retry.solver(m)?;
             let out = scaled.run(self.clock, left)?;
-            scaled.finish(out, self.clock, self.solve.line).ok()?
+            scaled.finish(out, self.clock, self.solve.line, true).ok()?
         };
         self.used = self.used.saturating_add(solution.iterations);
         if solution.primal.is_empty()
@@ -297,7 +297,7 @@ pub(crate) fn escape_plateau(
     limit: i32,
 ) -> Option<Solution> {
     let clock = Clock {
-        started: std::time::Instant::now(),
+        started: crate::clock::Instant::now(),
         seconds,
     };
     let model = Model::new(p, solve.maximize);

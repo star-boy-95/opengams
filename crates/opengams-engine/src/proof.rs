@@ -29,16 +29,18 @@ pub(crate) use feasibility::{RowLimits, RowSlack};
 pub(crate) mod uncertainty;
 
 mod constants;
+pub(crate) use constants::{Decisions, Open, ordinary, settles, sign};
 #[cfg(feature = "native")]
-pub(crate) use constants::without_constant_rows;
-pub(crate) use constants::{Decisions, ordinary, settles, sign};
+pub(crate) use constants::{only_fixed, without_constant_rows};
 
-/// Find an affine equality that still fixes the objective after fixing
-/// columns and reconstructing all coefficients of the original equation.
-/// The reported marginal comes from the same collected row as in IPOPT.
+/// Whether the objective is the same at every feasible point: an affine
+/// equality fixes it, also after fixing columns and reconstructing all
+/// coefficients of the original equation, or its variable is fixed itself.
+/// The reported marginal is that of the row, from the same collected row as
+/// in IPOPT, and without such a row that of the objective variable.
 #[cfg(feature = "native")]
-pub(crate) fn constant_objective(p: &Problem) -> Option<(usize, f64)> {
-    p.rows.iter().enumerate().find_map(|(i, row)| {
+pub(crate) fn constant_objective(p: &Problem) -> Option<(Option<usize>, f64)> {
+    let row = p.rows.iter().enumerate().find_map(|(i, row)| {
         if row.sense != "e" {
             return None;
         }
@@ -47,17 +49,24 @@ pub(crate) fn constant_objective(p: &Problem) -> Option<(usize, f64)> {
         if !price.is_finite() {
             return None;
         }
+        let fixed = |j: usize| j != 0 && p.cols[j].lo == p.cols[j].up;
         let ops: Vec<_> = row
             .expression
             .iter()
             .map(|&s| match s {
-                Step::Column(j) if p.cols[j].lo == p.cols[j].up => Step::Number(p.cols[j].lo),
+                Step::Column(j) if fixed(j) => Step::Number(p.cols[j].lo),
                 _ => s,
             })
             .collect();
         let terms = Exact::rebuild(&ops)?.coefficients;
-        (terms.len() == 1 && terms.get(&0).is_some_and(|c| !c.is_zero())).then_some((i, price))
-    })
+        (terms.len() == 1 && terms.get(&0).is_some_and(|c| !c.is_zero()))
+            .then_some((Some(i), price))
+    });
+    let itself = || {
+        let v = p.cols.first()?;
+        (v.lo == v.up).then_some((None, 1.))
+    };
+    row.or_else(itself)
 }
 
 const MAX_BITS: u64 = 32_768;
@@ -101,12 +110,55 @@ fn square_root(x: &Q) -> Option<Q> {
 fn special_value(name: &str, x: &Q) -> Option<Q> {
     match name {
         "sqrt" => square_root(x),
-        "sin" | "tan" | "arcsin" | "arctan" | "sinh" | "tanh" if x.is_zero() => Some(Q::zero()),
+        "sin" | "tan" | "arcsin" | "arctan" | "sinh" | "tanh" | "entropy" if x.is_zero() => {
+            Some(Q::zero())
+        }
         "cos" | "cosh" | "exp" if x.is_zero() => Some(Q::one()),
         "errorf" if x.is_zero() => Q::from_float(0.5),
-        "log" | "log2" | "log10" if x.is_one() => Some(Q::zero()),
+        "log" | "log2" | "log10" | "entropy" if x.is_one() => Some(Q::zero()),
         _ => None,
     }
+}
+
+/// The value of an operation on constants, if it is known without rounding.
+fn exact_value(op: Step, args: &[Q]) -> Option<Q> {
+    let value = match (op, args) {
+        (Step::Binary(op), [a, b]) => {
+            let value = Exact::number(a.clone()).operation(op, Exact::number(b.clone()))?;
+            value.offset
+        }
+        (Step::SmoothMin(sine), [a, b, mu]) => {
+            if mu.is_negative() {
+                return None;
+            }
+            let d = a - b;
+            if d.abs() >= *mu {
+                a.min(b).clone()
+            } else if sine {
+                return None;
+            } else {
+                let n = |x: i32| Q::from_integer(x.into());
+                let z2 = (d / mu).pow(2);
+                let h = (n(3) + &z2 * (n(6) - &z2)) / n(8);
+                (a + b - mu * h) / n(2)
+            }
+        }
+        (Step::Extremum(true), [a, b]) => a.min(b).clone(),
+        (Step::Extremum(false), [a, b]) => a.max(b).clone(),
+        (Step::Function(name), [a]) => match name {
+            "abs" => a.abs(),
+            "sign" => a.signum(),
+            "floor" => a.floor(),
+            "ceil" => a.ceil(),
+            "trunc" => a.trunc(),
+            "round" => a.round(),
+            "frac" => a.fract(),
+            "sqr" => a.pow(2),
+            _ => special_value(name, a)?,
+        },
+        _ => return None,
+    };
+    small(&value).then_some(value)
 }
 
 impl Exact {
@@ -183,6 +235,14 @@ impl Exact {
             Op::Pow
                 if b.constant()
                     && self.constant()
+                    && (self.offset.is_one()
+                        || self.offset.is_zero() && b.offset.is_positive()) =>
+            {
+                Some(self)
+            }
+            Op::Pow
+                if b.constant()
+                    && self.constant()
                     && Q::from_float(0.5).as_ref() == Some(&b.offset) =>
             {
                 square_root(&self.offset).map(Self::number)
@@ -241,61 +301,13 @@ impl Exact {
                     let b = stack.pop()?;
                     stack.pop()?.operation(op, b)?
                 }
-                Step::SmoothMin(sine) => {
-                    let mu = stack.pop()?;
-                    let b = stack.pop()?;
-                    let a = stack.pop()?;
-                    if !mu.constant() || !a.constant() || !b.constant() || mu.offset.is_negative() {
-                        return None;
-                    }
-                    let d = &a.offset - &b.offset;
-                    if d.abs() >= mu.offset {
-                        if d.is_negative() { a } else { b }
-                    } else if sine {
-                        return None;
-                    } else {
-                        let n = |x: i32| Q::from_integer(x.into());
-                        let z2 = (d / &mu.offset).pow(2);
-                        let h = (n(3) + &z2 * (n(6) - &z2)) / n(8);
-                        let value = (a.offset + b.offset - mu.offset * h) / n(2);
-                        if !small(&value) {
-                            return None;
-                        }
-                        Self::number(value)
-                    }
-                }
-                Step::Extremum(minimum) => {
-                    let b = stack.pop()?;
-                    let a = stack.pop()?;
-                    if !a.constant() || !b.constant() {
-                        return None;
-                    }
-                    if (a.offset < b.offset) == minimum {
-                        a
-                    } else {
-                        b
-                    }
-                }
-                Step::Function(name) => {
-                    let a = stack.pop()?;
-                    if !a.constant() {
-                        return None;
-                    }
-                    let value = match name {
-                        "abs" => a.offset.abs(),
-                        "sign" => a.offset.signum(),
-                        "floor" => a.offset.floor(),
-                        "ceil" => a.offset.ceil(),
-                        "trunc" => a.offset.trunc(),
-                        "round" => a.offset.round(),
-                        "frac" => a.offset.fract(),
-                        "sqr" => a.offset.pow(2),
-                        _ => special_value(name, &a.offset)?,
-                    };
-                    if !small(&value) {
-                        return None;
-                    }
-                    Self::number(value)
+                op => {
+                    let args = stack.split_off(stack.len().checked_sub(op.arity())?);
+                    let args: Vec<Q> = args
+                        .into_iter()
+                        .map(|a| a.constant().then_some(a.offset))
+                        .collect::<Option<_>>()?;
+                    Self::number(exact_value(op, &args)?)
                 }
             };
             // A rational equality cannot stand in for the whole interval
@@ -419,7 +431,7 @@ pub(crate) fn written_range(
         }
     })
 }
-fn outward_pair(exact: &Q) -> Option<[f64; 2]> {
+pub(crate) fn outward_pair(exact: &Q) -> Option<[f64; 2]> {
     let v = exact.to_f64()?;
     let rounded = rational(v)?;
     Some([
@@ -541,24 +553,28 @@ pub fn remove_additive_cancellations(steps: &mut [Step]) {
                 } else if !a.is_empty() {
                     return;
                 } else {
-                    // Only what is exact: 0**w for a positive w, and 1**w.
-                    let same = zero(&v) && w.is_some_and(|w| w.is_positive())
-                        || v.as_ref().is_some_and(Q::is_one);
-                    (BTreeMap::new(), v.filter(|_| same))
+                    // 1**w is 1, also where w itself is not known exactly.
+                    let value = match (v, w) {
+                        (Some(v), _) if v.is_one() => Some(v),
+                        (Some(v), Some(w)) => exact_value(step, &[v, w]),
+                        _ => None,
+                    };
+                    (BTreeMap::new(), value)
                 }
             }
             other => {
-                let count = match other {
-                    Step::Function(_) => 1,
-                    Step::SmoothMin(_) => 3,
-                    _ => 2,
+                let Some(first) = stack.len().checked_sub(other.arity()) else {
+                    return;
                 };
-                for _ in 0..count {
-                    if !stack.pop().is_some_and(|(a, _)| a.is_empty()) {
-                        return;
-                    }
+                let args = stack.split_off(first);
+                if args.iter().any(|(a, _)| !a.is_empty()) {
+                    return;
                 }
-                (BTreeMap::new(), None)
+                let args: Option<Vec<Q>> = args.into_iter().map(|(_, v)| v).collect();
+                (
+                    BTreeMap::new(),
+                    args.and_then(|args| exact_value(other, &args)),
+                )
             }
         };
         stack.push(value);
@@ -588,6 +604,12 @@ pub fn slopes(steps: &[Step]) -> Option<Vec<(usize, f64)>> {
             slope.is_finite().then_some((j, slope))
         })
         .collect()
+}
+
+/// The constant of an affine expression, rounded from its exact value.
+#[cfg(feature = "native")]
+pub fn constant(steps: &[Step]) -> Option<f64> {
+    outward_pair(&Exact::rebuild(steps)?.offset).map(|[lo, _]| lo)
 }
 
 /// Every operation in an exactly reconstructed affine expression is
@@ -632,6 +654,23 @@ mod linear {
     /// A solver can prove the wrong linear model infeasible just as it can
     /// optimize the wrong model. Compare *coefficients* even without a point.
     pub fn changed(p: &Problem, primal: &[f64]) -> Result<bool> {
+        let origin = std::cell::OnceCell::new();
+        for row in &p.rows {
+            if row.sense != "n" && row_changed(p, row, primal, &origin)? {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
+    /// The same for one row. `origin` keeps the point with every free
+    /// column at zero for the next one.
+    pub(crate) fn row_changed(
+        p: &Problem,
+        row: &crate::generate::Row,
+        primal: &[f64],
+        origin: &std::cell::OnceCell<Vec<f64>>,
+    ) -> Result<bool> {
         // Recognize a sum or difference of distinct literal multiples and
         // one small literal offset. The affine reconstruction already
         // checked the stack. Counting the variable occurrences against
@@ -666,105 +705,94 @@ mod linear {
             }
             offset && terms == columns
         }
-        let mut origin = None;
-        for row in &p.rows {
-            if row.sense == "n" {
-                continue;
+        let uncertain =
+            || Diagnostic::gap(row.line, "cannot bound rounding in the original equation");
+        let a = row.affine.as_ref().ok_or_else(uncertain)?;
+        let mut constant = rational(a.constant).ok_or_else(uncertain)?;
+        let mut largest = a.constant.abs();
+        let mut norm = 0.0_f64;
+        let mut extent = 0.0_f64;
+        for (&j, &coef) in &a.terms {
+            let col = &p.cols[j];
+            let start = if col.initial == 0.0 { 1.0 } else { col.initial };
+            let x = primal
+                .get(j)
+                .copied()
+                .unwrap_or(start.max(col.lo).min(col.up));
+            largest = largest.max((x * coef).abs());
+            norm = norm.max(coef.abs());
+            extent = extent.max(x.abs());
+            if col.lo == col.up {
+                constant += rational(coef).ok_or_else(uncertain)?
+                    * rational(col.lo).ok_or_else(uncertain)?;
             }
-            let uncertain =
-                || Diagnostic::gap(row.line, "cannot bound rounding in the original equation");
-            let a = row.affine.as_ref().ok_or_else(uncertain)?;
-            let mut constant = rational(a.constant).ok_or_else(uncertain)?;
-            let mut largest = a.constant.abs();
-            let mut norm = 0.0_f64;
-            let mut extent = 0.0_f64;
-            for (&j, &coef) in &a.terms {
-                let col = &p.cols[j];
-                let start = if col.initial == 0.0 { 1.0 } else { col.initial };
-                let x = primal
-                    .get(j)
-                    .copied()
-                    .unwrap_or(start.max(col.lo).min(col.up));
-                largest = largest.max((x * coef).abs());
-                norm = norm.max(coef.abs());
-                extent = extent.max(x.abs());
-                if col.lo == col.up {
-                    constant += rational(coef).ok_or_else(uncertain)?
-                        * rational(col.lo).ok_or_else(uncertain)?;
-                }
-            }
-            let mut slack = 1e-6_f64.max(1e-9 * largest);
-            if norm > 0.0 && norm < 1.0 {
-                slack = slack.min(norm * 1e-6_f64.max(1e-9 * extent));
-            }
-            let Some(mut original) = Exact::rebuild(&row.expression) else {
-                if !quadratic::affine_agreement(
-                    p,
-                    row,
-                    constant.to_f64().ok_or_else(uncertain)?,
-                    slack,
-                )
+        }
+        let mut slack = 1e-6_f64.max(1e-9 * largest);
+        if norm > 0.0 && norm < 1.0 {
+            slack = slack.min(norm * 1e-6_f64.max(1e-9 * extent));
+        }
+        let Some(mut original) = Exact::rebuild(&row.expression) else {
+            if !quadratic::affine_agreement(p, row, constant.to_f64().ok_or_else(uncertain)?, slack)
                 .ok_or_else(uncertain)?
-                {
-                    return Ok(true);
-                }
-                continue;
-            };
-            for (&j, wanted) in &original.coefficients {
-                let Some(col) = p.cols.get(j) else {
-                    return Ok(true);
-                };
-                if col.lo == col.up {
-                    original.offset += wanted * rational(col.lo).ok_or_else(uncertain)?;
-                    continue;
-                }
-                let have = a.terms.get(&j).copied().unwrap_or(0.0);
-                // A sign change can remove every improving direction
-                // even when its activity is smaller than the row slack.
-                if wanted.is_positive() != (have > 0.) || wanted.is_negative() != (have < 0.) {
-                    return Ok(true);
-                }
-                let error = (wanted - rational(have).ok_or_else(uncertain)?)
-                    .abs()
-                    .to_f64()
-                    .ok_or_else(uncertain)?;
-                if error > 1e-12 * have.abs() && error * col.lo.abs().max(col.up.abs()) > slack {
-                    return Ok(true);
-                }
-            }
-            for (&j, coef) in &a.terms {
-                let col = &p.cols[j];
-                if col.lo != col.up && !original.coefficients.contains_key(&j) && *coef != 0. {
-                    return Ok(true);
-                }
-            }
-            // For a small slope, even the spacing of the floating-point
-            // endpoints of the decimal constant can exceed the slack.
-            // Substitute zero only after establishing affinity above.
-            let value = constant.to_f64().ok_or_else(uncertain)?;
-            if slack < crate::generate::residual::ulp(value).max(1e-20) {
-                let x = origin.get_or_insert_with(|| {
-                    p.cols
-                        .iter()
-                        .map(|v| if v.lo == v.up { v.lo } else { 0. })
-                        .collect::<Vec<_>>()
-                });
-                // Even a decimal interval much narrower than one ulp may
-                // straddle the exact binary offset. Try more digits before
-                // rejecting it, with the same slack and outward rounding.
-                let exceeds = |ends: [f64; 2]| ends.into_iter().any(|v| (v - value).abs() > slack);
-                if crate::decimal::interval(&row.expression, x).is_some_and(exceeds)
-                    && (original.offset != constant
-                        || !literal_row(&row.expression, original.coefficients.len())
-                        || p.cols.iter().any(|v| v.lo == v.up)
-                        || crate::decimal::refined_interval(&row.expression, x).is_none_or(exceeds))
-                {
-                    return Ok(true);
-                }
-            }
-            if (original.offset - constant).abs() > rational(slack).ok_or_else(uncertain)? {
+            {
                 return Ok(true);
             }
+            return Ok(false);
+        };
+        for (&j, wanted) in &original.coefficients {
+            let Some(col) = p.cols.get(j) else {
+                return Ok(true);
+            };
+            if col.lo == col.up {
+                original.offset += wanted * rational(col.lo).ok_or_else(uncertain)?;
+                continue;
+            }
+            let have = a.terms.get(&j).copied().unwrap_or(0.0);
+            // A sign change can remove every improving direction
+            // even when its activity is smaller than the row slack.
+            if wanted.is_positive() != (have > 0.) || wanted.is_negative() != (have < 0.) {
+                return Ok(true);
+            }
+            let error = (wanted - rational(have).ok_or_else(uncertain)?)
+                .abs()
+                .to_f64()
+                .ok_or_else(uncertain)?;
+            if error > 1e-12 * have.abs() && error * col.lo.abs().max(col.up.abs()) > slack {
+                return Ok(true);
+            }
+        }
+        for (&j, coef) in &a.terms {
+            let col = &p.cols[j];
+            if col.lo != col.up && !original.coefficients.contains_key(&j) && *coef != 0. {
+                return Ok(true);
+            }
+        }
+        // For a small slope, even the spacing of the floating-point
+        // endpoints of the decimal constant can exceed the slack.
+        // Substitute zero only after establishing affinity above.
+        let value = constant.to_f64().ok_or_else(uncertain)?;
+        if slack < crate::generate::residual::ulp(value).max(1e-20) {
+            let x = origin.get_or_init(|| {
+                p.cols
+                    .iter()
+                    .map(|v| if v.lo == v.up { v.lo } else { 0. })
+                    .collect::<Vec<_>>()
+            });
+            // Even a decimal interval much narrower than one ulp may
+            // straddle the exact binary offset. Try more digits before
+            // rejecting it, with the same slack and outward rounding.
+            let exceeds = |ends: [f64; 2]| ends.into_iter().any(|v| (v - value).abs() > slack);
+            if crate::decimal::interval(&row.expression, x).is_some_and(exceeds)
+                && (original.offset != constant
+                    || !literal_row(&row.expression, original.coefficients.len())
+                    || p.cols.iter().any(|v| v.lo == v.up)
+                    || crate::decimal::refined_interval(&row.expression, x).is_none_or(exceeds))
+            {
+                return Ok(true);
+            }
+        }
+        if (original.offset - constant).abs() > rational(slack).ok_or_else(uncertain)? {
+            return Ok(true);
         }
         Ok(false)
     }
@@ -892,7 +920,7 @@ mod linear {
     }
 }
 #[cfg(feature = "native")]
-pub(crate) use linear::{changed, holds_as_written, verify_export};
+pub(crate) use linear::{changed, holds_as_written, row_changed, verify_export};
 
 #[cfg(test)]
 mod tests {
@@ -975,6 +1003,31 @@ mod tests {
             remove_additive_cancellations(&mut row);
             assert_eq!(row[1], Absent(0));
         }
+    }
+    #[test]
+    fn a_factor_that_is_zero_through_a_function_removes_a_column() {
+        let gone = |factor: &[Step]| {
+            let mut row = factor.to_vec();
+            row.extend([Absent(0), Binary(Op::Mul)]);
+            remove_additive_cancellations(&mut row);
+            row[factor.len()] == Number(0.)
+        };
+        for name in ["sqr", "abs", "sign", "sqrt", "sin", "tanh"] {
+            assert!(gone(&[Number(0.), Function(name)]), "{name}");
+        }
+        assert!(gone(&[Number(1.), Function("log")]));
+        assert!(gone(&[Number(0.), Number(3.), Extremum(true)]));
+        assert!(gone(&[Number(0.), Number(-3.), Extremum(false)]));
+        assert!(!gone(&[Number(0.), Number(3.), Extremum(false)]));
+        assert!(gone(&[Number(0.), Number(1.5), Binary(Op::SignPow)]));
+        assert!(!gone(&[Number(1.5), Number(0.), Binary(Op::SignPow)]));
+        // Rounded to 0, but not 0.
+        assert!(!gone(&[Number(1e-200), Function("sqr")]));
+        assert!(!gone(&[Number(std::f64::consts::PI), Function("sin")]));
+        // Not known, or without a value.
+        assert!(!gone(&[Column(0), Function("abs")]));
+        assert!(!gone(&[Number(0.), Function("log")]));
+        assert!(!gone(&[Number(0.), Function("cos")]));
     }
     #[cfg(feature = "native")]
     #[test]

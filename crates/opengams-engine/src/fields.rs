@@ -2,13 +2,14 @@
 //! exceptions to the default. Solver records preserve explicit zeroes.
 use crate::arithmetic::{self, Op, number};
 use crate::source::Mode;
+mod assigned;
 mod bulk;
 mod declaration;
 use crate::ast::*;
 use crate::error::{Diagnostic, Result};
 use crate::index::Domain;
 use crate::runtime::{Env, Runtime};
-use crate::store::records;
+use crate::store::table;
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -37,8 +38,109 @@ pub struct Fields {
     explicit_bounds: BTreeSet<(usize, Key)>,
     equation_data: BTreeMap<Key, [Option<f64>; 5]>,
     loaded: BTreeSet<Key>,
+    /// Rows of an equation with the result of a solve.
+    solved: BTreeSet<Key>,
+    /// Assignments to the fields of an equation.
+    assigned: [assigned::Assigned; 5],
 }
+/// What the snapshot of a symbol does not show.
+#[derive(Debug, Default, serde::Serialize, serde::Deserialize)]
+pub(crate) struct Note {
+    pub scalar: bool,
+    declared_domain: bool,
+    loaded_type: bool,
+    nonfinite: [bool; 5],
+    explicit_bounds: Vec<(usize, Vec<String>)>,
+    equation_data: Vec<(Vec<String>, [Option<crate::context::Number>; 5])>,
+    loaded: Vec<Vec<String>>,
+    #[serde(default)]
+    solved: Vec<Vec<String>>,
+    #[serde(default)]
+    assigned: [assigned::Note; 5],
+}
+
 impl Fields {
+    pub(crate) fn note(&self, labels: &Labels) -> Note {
+        let key = |key: &Key| labels.key(key).into_iter().map(str::to_owned).collect();
+        Note {
+            scalar: self.scalar,
+            declared_domain: self.declared_domain,
+            loaded_type: self.loaded_type,
+            nonfinite: self.nonfinite,
+            explicit_bounds: self
+                .explicit_bounds
+                .iter()
+                .map(|(n, k)| (*n, key(k)))
+                .collect(),
+            equation_data: self
+                .equation_data
+                .iter()
+                .map(|(k, row)| (key(k), row.map(|x| x.map(crate::context::Number))))
+                .collect(),
+            loaded: self.loaded.iter().map(key).collect(),
+            solved: self.solved.iter().map(key).collect(),
+            assigned: std::array::from_fn(|n| self.assigned[n].note(labels)),
+        }
+    }
+    /// The records of an earlier program, with its notes if it had any.
+    pub(crate) fn resume(
+        equation: bool,
+        kind: &str,
+        defaults: [f64; 5],
+        values: [BTreeMap<Key, f64>; 5],
+        note: Option<&Note>,
+        key: &dyn Fn(&[String]) -> Result<Key>,
+    ) -> Result<Self> {
+        let special = |n: usize| values[n].values().any(|x| !x.is_finite());
+        let mut out = Self {
+            domain: Vec::new(),
+            description: String::new(),
+            kind: String::new(),
+            base: [0., 0., 0., 0., 1.],
+            defaults: [0., 0., 0., 0., 1.],
+            equation,
+            scalar: false,
+            declared_domain: true,
+            // Without notes the records come from a data file.
+            loaded_type: equation,
+            nonfinite: std::array::from_fn(special),
+            explicit_bounds: Default::default(),
+            equation_data: Default::default(),
+            loaded: Default::default(),
+            solved: Default::default(),
+            assigned: Default::default(),
+            values,
+        };
+        out.set_type(kind);
+        out.defaults = defaults;
+        if let Some(note) = note {
+            out.scalar = note.scalar;
+            out.declared_domain = note.declared_domain;
+            out.loaded_type = note.loaded_type;
+            for (new, &old) in out.nonfinite.iter_mut().zip(&note.nonfinite) {
+                *new |= old;
+            }
+            for (n, k) in &note.explicit_bounds {
+                if matches!(*n, LOWER | UPPER) {
+                    out.explicit_bounds.insert((*n, key(k)?));
+                }
+            }
+            for (k, row) in &note.equation_data {
+                out.equation_data
+                    .insert(key(k)?, row.map(|x| x.map(|x| x.0)));
+            }
+            for k in &note.loaded {
+                out.loaded.insert(key(k)?);
+            }
+            for k in &note.solved {
+                out.solved.insert(key(k)?);
+            }
+            for (new, old) in out.assigned.iter_mut().zip(&note.assigned) {
+                *new = assigned::Assigned::resume(old, key)?;
+            }
+        }
+        Ok(out)
+    }
     pub fn new(item: &Declaration, domain: Vec<String>) -> Self {
         let mut f = Self {
             domain,
@@ -55,6 +157,8 @@ impl Fields {
             explicit_bounds: Default::default(),
             equation_data: Default::default(),
             loaded: Default::default(),
+            solved: Default::default(),
+            assigned: Default::default(),
         };
         f.set_type(if item.subtype.is_empty() {
             "free"
@@ -88,7 +192,10 @@ impl Fields {
             "m" => MARGINAL,
             "lo" => LOWER,
             "up" => UPPER,
-            "scale" => SCALE,
+            "scale" => {
+                self.check_scale(name, line)?;
+                SCALE
+            }
             "prior" if self.discrete() => SCALE,
             "prior" => {
                 return Err(Diagnostic::eval(
@@ -166,10 +273,10 @@ impl Fields {
     pub fn keys(&self) -> BTreeSet<&Key> {
         self.values.iter().flat_map(|x| x.keys()).collect()
     }
-    pub fn snapshot(&self, labels: &Labels) -> Value {
+    pub fn snapshot(&self, labels: &Labels, packed: bool) -> Value {
         let mut obj = json!({"domain":self.domain,"description":self.description,"type":self.kind,"defaults":self.defaults.map(number)});
         for (i, name) in NAMES.iter().enumerate() {
-            obj[*name] = Value::Array(records(labels, &self.values[i]));
+            obj[*name] = table(labels, &self.values[i], packed);
         }
         obj
     }
@@ -194,6 +301,9 @@ impl Runtime<'_> {
     /// Whether a number can be read from the field that a reference names.
     pub(crate) fn readable(&self, r: &Reference, f: &Fields) -> Result<Option<usize>> {
         let name = &r.name;
+        if r.attr.is_empty() && !f.equation && self.levels.borrow().is_some() {
+            return Ok(Some(LEVEL));
+        }
         let attr = self.attr(r);
         let line = r.line;
         if attr.is_empty() {
@@ -236,6 +346,13 @@ impl Runtime<'_> {
         k: &Key,
     ) -> Result<f64> {
         let name = &r.name;
+        if r.attr.is_empty()
+            && let Some(levels) = &*self.levels.borrow()
+        {
+            let (lo, up) = f.bounds(k);
+            let level = levels.get(&(name.clone(), k.clone())).copied();
+            return Ok(level.unwrap_or_else(|| if lo == up { lo } else { f.get(LEVEL, k) }));
+        }
         let attr = self.attr(r);
         let line = r.line;
         let kind = if f.equation { "equation" } else { "variable" };
@@ -289,7 +406,13 @@ impl Runtime<'_> {
         if which.is_none() && (attr != "fx" || f.equation) {
             return Err(Diagnostic::eval(
                 line,
-                format!("Unknown {kind} attribute '.{attr}' on '{name}'"),
+                if attr == "stage" {
+                    format!(
+                        "'{name}.stage' is not supported. Give the scenarios of a stochastic program an index of their own and solve it as one model"
+                    )
+                } else {
+                    format!("Unknown {kind} attribute '.{attr}' on '{name}'")
+                },
             ));
         }
         self.check_assignment(r, cond, value, env)?;
@@ -305,7 +428,9 @@ impl Runtime<'_> {
         let mut staged = Vec::new();
         let validate = self.key_check(name, &f.domain, line, f.declared_domain);
         // A default value needs no record, unless there is one to remove.
-        let sparse = which.filter(|_| attr != "scale" && plan.one_to_one(self, &r.args));
+        // For an equation the assignment itself is noted, too.
+        let sparse =
+            which.filter(|_| !f.equation && attr != "scale" && plan.one_to_one(self, &r.args));
         let mut rhs = crate::index::AssignmentValue::prepare(self, &plan, value);
         plan.walk_field(self, env, r, value, &mut |scope| {
             let Some(k) = self.key(&r.args, scope)? else {
@@ -325,14 +450,6 @@ impl Runtime<'_> {
             Ok(())
         })?;
         drop(validate);
-        // Evaluate the entire right hand side before checking the records.
-        // An expression error in a later row takes precedence over a bad
-        // field value, and no part of the assignment has taken effect yet.
-        if attr == "scale" && f.discrete() {
-            for (key, value) in &staged {
-                f.check_scale(name, key, *value, line)?;
-            }
-        }
         for &(_, v) in &staged {
             if v.is_nan() {
                 let field = if attr == "prior" { "scale" } else { attr };
@@ -359,6 +476,9 @@ impl Runtime<'_> {
         }
         for (key, x) in staged {
             if let Some(i) = which {
+                if out.equation {
+                    out.assigned[i].add(&key);
+                }
                 out.write(i, key, x);
             } else {
                 out.write(LOWER, key.clone(), x);
@@ -435,11 +555,24 @@ mod tests {
         }
     }
     #[test]
-    fn priority_guard() {
-        let v = run(&Job {
-            source: "integer variable x;x.prior=inf;x.scale=2;".into(),
-            ..Job::default()
-        });
-        assert_eq!(v["error"]["kind"], "EvaluationError", "{v}");
+    fn discrete_variables_have_no_scale_factor() {
+        for source in [
+            "integer variable x;x.prior=inf;x.scale=2;",
+            "binary variable x;x.scale=5;",
+            "binary variable x;scalar r;r=x.scale;",
+            "set i/a/;binary variable x(i);x.scale(i)=5;",
+            "integer variable x/scale 5/;",
+            "integer variable x;display x.scale;",
+            "integer variable x;option clear=x.scale;",
+            "variable x;x.scale=5;binary variable x;",
+            "variable x/scale 5/;binary variable x;",
+        ] {
+            let v = run(&Job {
+                source: source.into(),
+                ..Job::default()
+            });
+            let message = v["error"]["message"].as_str().unwrap_or_default();
+            assert!(message.contains("Use .prior"), "{source}: {v}");
+        }
     }
 }

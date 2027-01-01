@@ -59,6 +59,7 @@ impl Directive<'_> {
     fn spelling(&self) -> &str {
         match self.name {
             "gdxload" => "gdxLoad",
+            "gdxloadall" => "gdxLoadAll",
             "declareandload" => "declareAndLoad",
             name => name,
         }
@@ -145,19 +146,28 @@ impl DataFiles {
         let split_tail = |text: &'a str| text.split_at(text.find('$').unwrap_or(text.len()));
         let mut temporary;
         let mut declared = None;
-        let (input, body, tail) = if matches!(name, "gdxload" | "declareandload") {
+        let (input, body, tail) = if matches!(name, "gdxload" | "gdxloadall" | "declareandload") {
             let (file, items) = word(rest);
             let (items, tail) = split_tail(items);
             if file.is_empty() {
                 return Err(ctx.fail(format!("${} needs a file name", ctx.spelling())));
             }
             let declare = name == "declareandload";
-            if declare && !items.trim_matches([' ', ';']).is_empty() {
-                return Err(ctx.fail("$declareAndLoad takes only a file name"));
+            if name != "gdxload" && !items.trim_matches([' ', ';']).is_empty() {
+                return Err(ctx.fail(format!("${} takes only a file name", ctx.spelling())));
             }
             temporary = ctx.open(file)?;
             if declare {
                 declared = Some(declare::from_file(source, &ctx, &temporary.file.symbols)?);
+            } else if name == "gdxloadall" {
+                let items = declare::known(source, &ctx, &mut temporary.file)?;
+                if items.is_empty() {
+                    source.tell(format!(
+                        "$gdxLoadAll: {file} has no symbol that is declared here"
+                    ));
+                    return Ok(tail);
+                }
+                declared = Some(items);
             }
             ctx.name = "load";
             (Some(&mut temporary), items, tail)
@@ -291,7 +301,7 @@ impl DataFiles {
             load.read(&mut runtime, Records::File(input), &items)?;
             batch.labels = labels.spelling.split_off(batch.base);
         }
-        source.log.extend(messages);
+        messages.into_iter().for_each(|text| source.tell(text));
         source.batches.push(batch);
         Ok(tail)
     }
@@ -361,7 +371,7 @@ pub(super) fn embedded(ctx: &Directive<'_>, source: &mut Source, block: &Block) 
         &items,
     )?;
     batch.labels = labels.spelling.split_off(batch.base);
-    source.log.extend(messages);
+    messages.into_iter().for_each(|text| source.tell(text));
     source.env.extend(data.env);
     if !batch.entries.is_empty() {
         source.batches.push(batch);
@@ -650,6 +660,16 @@ impl Load<'_, '_> {
                 }
                 symbol.records = kept;
             }
+            if ctx.name.ends_with('r')
+                && !ctx.modes.has(Mode::MultiR)
+                && rt.sets.contains_key(&name)
+                && has_records(rt, &name)
+                && let Some(other) = rt.dependent(&name)
+            {
+                self.messages.push(format!(
+                    "{action} {name}: this set is the domain of '{other}' and already has data. GAMS replaces it only after $onMultiR"
+                ));
+            }
             let mut clear = replace;
             self.singleton(rt, &name, &mut symbol, labels, &mut clear)
                 .map_err(error)?;
@@ -778,6 +798,24 @@ mod tests {
         );
         assert_eq!(v["state"]["labels"], json!(["a", "B", "C"]), "{v}");
         assert_eq!(v["state"]["params"]["t"]["records"][0][1], 12.);
+        for (head, notice) in [
+            ("set i /b/; parameter p(i) /b 5/;", true),
+            ("set i /b/; parameter p(i) /b 5/;\n$onMultiR", false),
+            ("set i; parameter p(i);", false),
+            ("set i /b/;", false),
+        ] {
+            let source = crate::source::preprocess(&Job {
+                source: format!("{head}\n$gdxin {}\n$loadR i", file.to_string_lossy()),
+                ..Default::default()
+            })
+            .unwrap();
+            let text = source.log.concat();
+            assert_eq!(
+                text.contains("only after $onMultiR"),
+                notice,
+                "{head}: {text}"
+            );
+        }
         let v = execute("set i /b,a/;parameter p(i);\n$gdxLoad FILE p\n");
         assert_eq!(
             v["state"]["params"]["p"]["records"],

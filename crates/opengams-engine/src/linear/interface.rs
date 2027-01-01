@@ -1,15 +1,17 @@
 //! Two calling conventions for the same native HiGHS library. The SciPy
 //! interface minimizes a signed objective, puts <= rows before equalities
 //! in linprog and calls milp without presolve. Never change column order.
+use crate::clock::Instant;
 use crate::generate::Problem;
 use crate::scaling::{self, Scales};
 use opengams_native::{Candidate, Limits, Linear};
-use std::time::Instant;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Interface {
     Highs,
     Scipy,
+    /// The conic interface compiles the model for this one.
+    Clarabel,
 }
 
 /// Positive counts request workers. Negative counts leave that many
@@ -27,6 +29,7 @@ impl Interface {
         match self {
             Self::Highs => "highs",
             Self::Scipy => "scipy",
+            Self::Clarabel => "clarabel",
         }
     }
     pub fn objective_sign(self, maximize: bool) -> f64 {
@@ -119,7 +122,7 @@ impl Interface {
         Ok(retry)
     }
 
-    fn limits(self, p: &Problem, integer: bool) -> Limits {
+    pub fn limits(self, p: &Problem, integer: bool) -> Limits {
         let scipy_mip = self == Self::Scipy && integer;
         let option = |key: &str, fallback: f64| p.options.get(key).copied().unwrap_or(fallback);
         let threads = (self == Self::Highs).then(|| {
@@ -223,7 +226,8 @@ impl Interface {
             1..=5 | 15 => (7, 4),
             _ if scipy && integer && !feasible => (14, 4),
             _ if scipy => (12, 4),
-            _ => (14, 1),
+            // It stopped without a status.
+            _ => (14, 4),
         }
     }
 }

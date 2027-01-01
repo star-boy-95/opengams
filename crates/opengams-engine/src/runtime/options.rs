@@ -71,7 +71,119 @@ fn numeric(key: &str, v: &Setting, line: usize) -> Result<f64> {
     Ok(x)
 }
 
+/// Two options that have only their default value here.
+fn unsupported(key: &str, shown: &str, line: usize) -> Diagnostic {
+    let (only, instead) = if key == "solveopt" {
+        (
+            "merge",
+            "Set the .l and .m of what the solve leaves out to 0 yourself",
+        )
+    } else {
+        ("0", "Set the upper bounds with x.up")
+    };
+    Diagnostic::eval(
+        line,
+        format!("Option {key} = {shown} is not supported, only {only}. {instead}"),
+    )
+}
+
+/// The types of model, each with its own solver.
+const SOLVED: &[&str] = &[
+    "lp", "mip", "rmip", "nlp", "dnlp", "minlp", "qcp", "cns", "mcp", "miqcp", "rminlp", "rmiqcp",
+    "mpec", "rmpec", "emp",
+];
+
 impl Runtime<'_> {
+    /// The options of the command line hold as if the program began with
+    /// them, or right after the data that the caller gave it. A program that
+    /// goes on after another one has them already.
+    pub(crate) fn call_options(&mut self, given: bool) -> Result<()> {
+        let options = self.options;
+        let Some(args) = options.gams_args.as_ref().filter(|_| {
+            options
+                .context
+                .as_ref()
+                .map_or(!given, |c| given && !c.goes_on())
+        }) else {
+            return Ok(());
+        };
+        let keys = |general| {
+            args.iter().filter_map(move |(name, value)| {
+                let key = crate::source::call::statement(name)?;
+                ((key == "solver") == general).then_some((key, value))
+            })
+        };
+        // The solver of a single type counts more than the general one.
+        for general in [true, false] {
+            for (key, value) in keys(general) {
+                let value = value.trim();
+                let value = if value.parse::<f64>().is_ok() {
+                    Setting::Number(value.into())
+                } else {
+                    Setting::Text(value.into())
+                };
+                self.settings(0, &[(key, value)])?;
+            }
+        }
+        Ok(())
+    }
+
+    /// The solver of the command line for one type of model. It is what
+    /// `option lp = default` goes back to.
+    fn called_solver(&self, kind: &str) -> Option<String> {
+        let args = self.options.gams_args.as_ref()?;
+        let choice = |wanted: &str| {
+            args.iter()
+                .filter(|(name, _)| {
+                    crate::source::call::statement(name).is_some_and(|key| key == wanted)
+                })
+                .map(|(_, value)| value.trim().to_ascii_lowercase())
+                .rfind(|value| value != "default")
+        };
+        choice(kind).or_else(|| {
+            choice("solver").filter(|name| crate::model::selection::applies(name, kind))
+        })
+    }
+
+    /// A general choice sets the solver of each type of model that the
+    /// solver can handle, so the last statement counts.
+    fn choose_solver(&mut self, key: &str, solver: &str) {
+        for kind in SOLVED {
+            let general = key == "solver"
+                && (solver == "default" || crate::model::selection::applies(solver, kind));
+            if key != *kind && !general {
+                continue;
+            }
+            let name = if solver == "default" {
+                self.called_solver(kind)
+            } else {
+                Some(solver.into())
+            };
+            match name {
+                Some(name) => self.solver_names.insert((*kind).into(), name),
+                None => self.solver_names.remove(*kind),
+            };
+        }
+    }
+
+    /// Refuse a solve that an unsupported option of the call would change.
+    pub(crate) fn check_call(&self, p: &crate::generate::Problem, line: usize) -> Result<()> {
+        for (key, allowed) in [("solveopt", ["merge", "1"]), ("intvarup", ["0", "0"])] {
+            let Some(value) = crate::source::call::value(self.options, key) else {
+                continue;
+            };
+            let concerned =
+                key == "solveopt" || p.cols.iter().any(|x| x.integer && x.up == f64::INFINITY);
+            if !p.options.contains_key(key)
+                && concerned
+                && !allowed.contains(&value.trim().to_ascii_lowercase().as_str())
+            {
+                return Err(unsupported(key, value, line));
+            }
+        }
+        Ok(())
+    }
+
     pub(super) fn settings(&mut self, line: usize, items: &[(String, Setting)]) -> Result<()> {
         for (key, value) in items {
             match value {
@@ -103,15 +215,9 @@ impl Runtime<'_> {
                     };
                     self.clear_symbol(&target.to_ascii_lowercase(), key, line)?;
                 }
-                "lp" | "mip" | "rmip" | "nlp" | "dnlp" | "minlp" | "qcp" | "cns" | "mcp"
-                | "miqcp" | "rminlp" | "rmiqcp" | "mpec" | "rmpec" | "emp" | "solver" => {
+                key if key == "solver" || SOLVED.contains(&key) => {
                     if let Setting::Text(solver) = value {
-                        if solver.eq_ignore_ascii_case("default") {
-                            self.solver_names.remove(key);
-                        } else {
-                            self.solver_names
-                                .insert(key.clone(), solver.to_ascii_lowercase());
-                        }
+                        self.choose_solver(key, &solver.to_ascii_lowercase());
                     } else {
                         let shown = if let Setting::Number(s) = value {
                             s
@@ -131,10 +237,12 @@ impl Runtime<'_> {
                         _ => "True",
                     };
                     if shown != expected && !(key == "solveopt" && shown == "1") {
-                        return Err(Diagnostic::eval(
-                            line,
-                            format!("Option {key} = {shown} is not supported, only {expected}"),
-                        ));
+                        // The program may still change a choice of the
+                        // call before a solve that it concerns.
+                        if line == 0 {
+                            continue;
+                        }
+                        return Err(unsupported(key, shown, line));
                     }
                     self.settings
                         .insert(key.clone(), f64::from(key == "solveopt"));
@@ -227,15 +335,6 @@ impl Runtime<'_> {
                 f.clear(n);
             }
         } else if let Some(n) = f.which(name, attr, line)? {
-            if attr == "scale" && f.discrete() && f.values[n].values().any(|v| *v == f64::INFINITY)
-            {
-                return Err(Diagnostic::eval(
-                    line,
-                    format!(
-                        "{name}.scale: a binary or integer variable has no scale factor, and .prior = inf, which shares its place, relaxes it. Use .prior"
-                    ),
-                ));
-            }
             f.clear(n);
         } else {
             return Err(Diagnostic::eval(

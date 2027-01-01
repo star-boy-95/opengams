@@ -1,7 +1,7 @@
 name: Build Prebuilt IPOPT Wheels
 
 # Builds self-contained py3-none-<platform> wheels for packages/opengams-ipopt/
-# across macOS arm64, Linux x86_64/aarch64, and Windows x86_64, verifies
+# across macOS arm64/x86_64, Linux x86_64/aarch64, and Windows x86_64, verifies
 # cross-OS numerical agreement within 1e-9, and uploads wheel artifacts for
 # local/offline testing. This workflow NEVER publishes to PyPI.
 
@@ -53,6 +53,11 @@ jobs:
             platform_tag: macosx_14_0_arm64
             mamba_platform: osx-arm64
             mamba_sha256: 488515013ecdeb3756bb81439a58d612866abecd0b3f3bbbc69de5e31a04efff
+          - os: macos-15-intel  # GitHub has Intel Macs until autumn 2027
+            platform_tag: macosx_11_0_x86_64
+            macos: '11.0'
+            mamba_platform: osx-64
+            mamba_sha256: 0d6a447ffb45a422089b10da0ee284a975e3c511e8445d561ce527626c542324
           - os: ubuntu-24.04
             platform_tag: manylinux_2_28_x86_64
             mamba_platform: linux-64
@@ -115,8 +120,8 @@ jobs:
           IPOPT_VER: ${{ inputs.ipopt_version || '3.14.*' }}
           MUMPS_VER: ${{ inputs.mumps_version || '5.8.*' }}
           BLAS_BACKEND: ${{ inputs.blas_backend || 'openblas' }}
-          # Solve for the wheel tag's macOS 14.0, not the runner's 15 (ignored off macOS).
-          CONDA_OVERRIDE_OSX: "14.0"
+          # Solve for the wheel tag's macOS, not the runner's 15 (ignored off macOS).
+          CONDA_OVERRIDE_OSX: ${{ matrix.macos || '14.0' }}
         run: |
           set -euo pipefail
           export MAMBA_ROOT_PREFIX="${RUNNER_TEMP}/mamba-root"
@@ -183,7 +188,9 @@ jobs:
             VENV_PY=".venv-smoke/bin/python"
           fi
           "${VENV_PY}" -m pip install --upgrade pip
-          "${VENV_PY}" -m pip install dist-ipopt/*.whl dist-root/*.whl numpy
+          # opengams-fast of this version may not be on PyPI yet
+          python packages/opengams-fast/without_engine.py dist-fast
+          "${VENV_PY}" -m pip install dist-ipopt/*.whl dist-root/*.whl dist-fast/*.whl numpy
           mkdir -p smoke-results
           "${VENV_PY}" - "${PLATFORM_TAG}" "smoke-results/${PLATFORM_TAG}.json" <<'PY'
           import ctypes
@@ -431,7 +438,7 @@ jobs:
           merge-multiple: true
           path: dist-all
 
-      - name: Compare nonlinear optima across all 4 platforms within 1e-9
+      - name: Compare nonlinear optima across all 5 platforms within 1e-9
         shell: bash
         run: |
           set -euo pipefail
@@ -443,6 +450,7 @@ jobs:
 
           expected_platforms = [
               "macosx_14_0_arm64",
+              "macosx_11_0_x86_64",
               "manylinux_2_28_x86_64",
               "manylinux_2_28_aarch64",
               "win_amd64",

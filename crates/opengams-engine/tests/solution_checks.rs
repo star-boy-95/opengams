@@ -27,7 +27,6 @@ fn no_claim_without_a_proof() {
     {
         return;
     }
-    let none: Truth = (0, &[]);
     let cases: [((&str, &str), &[Truth]); 10] = [
         (program!("cond_false_unbounded"), &[(1, &[(0, 1.)])]),
         (
@@ -46,8 +45,8 @@ fn no_claim_without_a_proof() {
             program!("nonconvex_minlp_false_global"),
             &[(1, &[(0, 999999938.03)]), (1, &[(0, 999999938.03)])],
         ),
-        (program!("saddle_plus_slack"), &[none]),
-        (program!("saddle_deg4"), &[none]),
+        (program!("saddle_plus_slack"), &[(2, &[(0, -1.)])]),
+        (program!("saddle_deg4"), &[(2, &[(0, -1.)])]),
         (program!("nlp_infeasible_unbounded"), &[(5, &[])]),
         (program!("mcp_wrong_bound"), &[(1, &[(0, 0.), (1, 1.)])]),
         (program!("ipopt_empty_jacobian"), &[(2, &[(0, 0.)])]),

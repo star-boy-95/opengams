@@ -4,13 +4,13 @@ mod form;
 mod tableau;
 use crate::arithmetic::compensated;
 use crate::ast::Solve;
+use crate::clock::Instant;
 use crate::error::{Diagnostic, Result};
 use crate::generate::Problem;
 use crate::rational::Q;
 use crate::results::Solution;
 use form::Form;
 use num_traits::ToPrimitive;
-use std::time::Instant;
 use tableau::{Budget, Stop, Tableau};
 
 pub(super) fn levels(p: &Problem, x: &[f64]) -> Option<Vec<f64>> {
@@ -302,7 +302,7 @@ fn settle(p: &Problem, s: &Solve, out: &Solution, seconds: f64) -> Option<Soluti
     let mut result = match exact.verdict {
         Verdict::Infeasible if out.model_status == 4 => exit(Stop::Infeasible, true, 0),
         Verdict::Infeasible => return None,
-        Verdict::Unbounded { base } => {
+        Verdict::Unbounded { base, .. } => {
             if base.len() != p.cols.len() {
                 return None;
             }
@@ -384,7 +384,7 @@ mod tests {
             ..Default::default()
         });
         let record = &out["solves"][0];
-        assert_eq!(record["model_status"], 7, "{out}");
+        assert_eq!(record["model_status"], 6, "{out}");
         assert_eq!(record["primal"], json!([0.]));
         assert_eq!(record["duals"], json!([1.]));
     }
@@ -432,7 +432,7 @@ mod tests {
             source: src.into(),
             ..Default::default()
         });
-        assert_eq!(out["solves"][0]["model_status"], 7, "{out}");
+        assert_eq!(out["solves"][0]["model_status"], 6, "{out}");
     }
     #[test]
     fn exact_ray_and_inconsistent_constraints() {

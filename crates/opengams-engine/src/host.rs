@@ -4,8 +4,8 @@
 mod dimensions;
 mod jobs;
 use crate::arithmetic::{number, read_number};
-use crate::ast::{Labels, LoadItem};
-use crate::error::{Diagnostic, Result};
+use crate::ast::{Control, Labels, LoadItem, Setting, Statement};
+use crate::error::{Diagnostic, Result, quoted};
 use crate::gdx::{self, Kind, Symbol, Value as Record};
 use crate::runtime::Runtime;
 use crate::source::Mode;
@@ -161,6 +161,31 @@ fn command_reply(
     Ok(reply)
 }
 
+/// Programs of a GAMS system that other systems do not have.
+/// The shell answers 127 if it does not find the program.
+pub(crate) fn utility(status: i32, command: &str) -> Option<&'static str> {
+    if status != 127 {
+        return None;
+    }
+    let name = command.trim_start_matches(['=', '"']).to_ascii_lowercase();
+    let name = name.split_whitespace().next()?.trim_end_matches(".exe");
+    Some(match name {
+        "xls2gms" => {
+            "xls2gms is no part of OpenGAMS. Read the workbook with $call gdxxrw or with PandasExcelReader in embedded Connect code"
+        }
+        "cholesky" | "eigenvalue" | "eigenvector" => {
+            "The matrix programs of GAMS are no part of OpenGAMS, except invert. Use embedded Python code with numpy.linalg"
+        }
+        "invert" => {
+            "At compile time invert is not available. Use execute 'invert ...' or executeTool 'linalg.invert i a inva'"
+        }
+        "gdx2xls" | "gdxviewer" | "gdxmerge" | "mdb2gms" | "sql2gms" => {
+            "This program is no part of OpenGAMS. Use embedded Connect or Python code"
+        }
+        _ => return None,
+    })
+}
+
 pub(crate) fn command(
     options: &crate::Options,
     env: &BTreeMap<String, Option<String>>,
@@ -211,14 +236,25 @@ impl Runtime<'_> {
             crate::error::quoted(name)
         );
         if !name.eq_ignore_ascii_case("win32.shellexecute") {
+            let name = name.to_ascii_lowercase();
+            let instead = match name.rsplit('.').next().unwrap_or_default() {
+                "cholesky" | "eigenvalue" | "eigenvector" | "ols" => {
+                    ". Use embedded Python code with numpy.linalg"
+                }
+                "csvread" | "csvwrite" | "xlsread" | "xlswrite" | "xlstalk" | "sqlitewrite"
+                | "sqliteread" | "exceldump" => {
+                    ". Use embedded Connect code, which reads and writes such files"
+                }
+                _ => "",
+            };
             return Err(Diagnostic::new(
                 "NotSupportedError",
                 line,
                 0,
-                format!("executeTool: {message}"),
+                format!("executeTool: {message}{instead}"),
             ));
         }
-        if self.options.check_only {
+        if self.check_only {
             return Ok(());
         }
         self.errorlevel.set(1);
@@ -229,7 +265,7 @@ impl Runtime<'_> {
             ));
         }
         self.log
-            .push(format!("executeTool: {message} and was left out"));
+            .keep(format!("executeTool: {message} and was left out"), true);
         Ok(())
     }
 
@@ -241,11 +277,7 @@ impl Runtime<'_> {
         check: bool,
         wait: bool,
     ) -> Result<()> {
-        if !wait
-            && self.options.allow_exec
-            && self.options.allow_file_io
-            && !self.options.check_only
-        {
+        if !wait && self.options.allow_exec && self.options.allow_file_io && !self.check_only {
             return self.start_command(line, command);
         }
         let check = check
@@ -257,6 +289,9 @@ impl Runtime<'_> {
             crate::host::command(self.options, &self.env, line, what, command, check)?;
         self.errorlevel.set(status);
         self.log.extend(log);
+        if let Some(hint) = utility(status, command) {
+            self.log.keep(hint.into(), true);
+        }
         Ok(())
     }
 
@@ -493,6 +528,65 @@ impl Reply {
             replace: write.replace,
             strict: write.strict,
         })
+    }
+}
+
+/// Refuse a program that names a solver of the host beside a command. Once
+/// the command has run, the host could not start the program again.
+pub(crate) fn needed(statements: &[Statement], options: &crate::Options) -> Result<()> {
+    struct Seen<'a> {
+        solvers: &'a [String],
+        command: bool,
+        solver: Option<(usize, &'a str)>,
+    }
+    fn walk<'a>(statements: &'a [Statement], seen: &mut Seen<'a>) {
+        for s in statements {
+            match s {
+                Statement::Command { .. } | Statement::Tool { .. } | Statement::Embedded(_) => {
+                    seen.command = true;
+                }
+                Statement::Put(put) => seen.command |= put.utility.is_some(),
+                Statement::Options(line, settings) => {
+                    for (_, value) in settings {
+                        if let Setting::Text(name) = value
+                            && seen.solvers.iter().any(|n| n.eq_ignore_ascii_case(name))
+                        {
+                            seen.solver.get_or_insert((*line, name));
+                        }
+                    }
+                }
+                Statement::Control(_, Control::Iterate(_, body)) => walk(body, seen),
+                Statement::Control(
+                    _,
+                    Control::If {
+                        branches,
+                        otherwise,
+                    },
+                ) => {
+                    for (_, body) in branches {
+                        walk(body, seen);
+                    }
+                    walk(otherwise, seen);
+                }
+                _ => (),
+            }
+        }
+    }
+    if !options.host_can_run || options.host_solvers.is_empty() || !options.undo.possible() {
+        return Ok(());
+    }
+    let mut seen = Seen {
+        solvers: &options.host_solvers,
+        command: false,
+        solver: None,
+    };
+    walk(statements, &mut seen);
+    match seen.solver.filter(|_| seen.command) {
+        Some((line, name)) => Err(Diagnostic::missing(
+            line,
+            format!("solver {}", quoted(name)),
+        )),
+        None => Ok(()),
     }
 }
 

@@ -42,10 +42,10 @@ fn solve_status(status: u8) -> &'static str {
     }
 }
 
-struct Names {
+pub(crate) struct Names {
     blocks: usize,
     order: Vec<usize>,
-    text: Vec<String>,
+    pub text: Vec<String>,
 }
 
 fn quote(label: &str) -> String {
@@ -56,12 +56,8 @@ fn quote(label: &str) -> String {
     }
 }
 
-fn spelled<'a>(rt: &'a Runtime<'_>, name: &'a str) -> &'a str {
-    rt.program.names.get(name).map_or(name, String::as_str)
-}
-
 impl Names {
-    fn new<'a>(rt: &Runtime<'_>, items: impl Iterator<Item = (&'a str, &'a Key)>) -> Self {
+    pub fn new<'a>(rt: &Runtime<'_>, items: impl Iterator<Item = (&'a str, &'a Key)>) -> Self {
         let mut ranks = HashMap::new();
         let items = items
             .map(|(symbol, key)| {
@@ -74,7 +70,7 @@ impl Names {
         order.sort_unstable_by_key(|&i| (items[i].0, items[i].2));
         let render = |i: usize, quoted: bool| {
             let (_, symbol, key) = items[i];
-            let mut s = spelled(rt, symbol).to_owned();
+            let mut s = rt.spelled(symbol).to_owned();
             if !key.is_empty() {
                 s.push('(');
                 for (j, &id) in key.iter().enumerate() {
@@ -132,7 +128,7 @@ fn header(out: &mut String, label: &str) {
     );
     let _ = writeln!(out, "{:->78}", "");
 }
-fn line(out: &mut String, name: &str, values: [f64; 4], acronyms: &[String]) {
+fn line(out: &mut String, name: &str, values: [f64; 4], acronyms: &[String], mark: &str) {
     let _ = write!(out, "{name:<28}");
     for x in values {
         let text = if x == 0. && !eps(x) {
@@ -142,11 +138,12 @@ fn line(out: &mut String, name: &str, values: [f64; 4], acronyms: &[String]) {
         };
         let _ = write!(out, " {text:>12}");
     }
+    out.push_str(mark);
     out.push('\n');
 }
 
-fn scientific(x: f64) -> String {
-    let value = format!("{x:.2e}");
+pub(crate) fn scientific(x: f64, digits: usize) -> String {
+    let value = format!("{x:.digits$e}");
     match value
         .split_once('e')
         .and_then(|(m, e)| Some((m, e.parse::<i32>().ok()?)))
@@ -158,7 +155,7 @@ fn scientific(x: f64) -> String {
 
 /// Generate completion messages from the final verified status. A
 /// provisional optimum can have been withdrawn after the solver returned.
-fn message(r: &Solution) -> String {
+pub(crate) fn message(r: &Solution) -> String {
     if !r.message.is_empty() {
         return r.message.clone();
     }
@@ -170,26 +167,36 @@ fn message(r: &Solution) -> String {
         ("highs", 4 | 10, 1) => "HighsModelStatus.kInfeasible".into(),
         ("highs", 3, 1) => "HighsModelStatus.kUnbounded".into(),
         ("auglag", 2, 1) if let Some(check) = &r.local_check => format!(
-            "Locally optimal NLP solution found (max violation={}, kkt={}, comp={})",
-            scientific(check.violation),
-            scientific(check.kkt),
-            scientific(check.complementarity)
+            "Locally optimal NLP solution found (max violation={}, kkt={}, comp={}){}",
+            scientific(check.violation, 2),
+            scientific(check.kkt, 2),
+            scientific(check.complementarity, 2),
+            r.caution()
         ),
         _ => String::new(),
     }
 }
 
 impl Runtime<'_> {
-    pub(crate) fn list_solve(&mut self, solve: &Solve, p: &Problem, r: &Solution, elapsed: f64) {
+    pub(crate) fn list_solve(
+        &mut self,
+        solve: &Solve,
+        p: &Problem,
+        r: &Solution,
+        elapsed: f64,
+        solver: &str,
+        message: &str,
+    ) {
         let columns = Names::new(self, p.cols.iter().map(|x| (x.name.as_str(), &x.key)));
         let rows = Names::new(self, p.rows.iter().map(|x| (x.name.as_str(), &x.key)));
-        let model = spelled(self, &solve.name).to_owned();
-        let objective = spelled(self, &solve.objective).to_owned();
+        let model = self.spelled(&solve.name).to_owned();
+        let objective = self.spelled(&solve.objective).to_owned();
+        let location = self.location(solve.line);
         let out = &mut self.solve_listings;
         let _ = writeln!(
             out,
-            "\n---- Equation Listing   SOLVE #{} {} (line {})\n",
-            self.solves.len() + 1,
+            "\n---- Equation Listing   SOLVE #{} {} (line {}){location}\n",
+            self.solved + 1,
             solve.name.to_ascii_uppercase(),
             solve.line
         );
@@ -259,8 +266,8 @@ impl Runtime<'_> {
         }
         let _ = writeln!(
             out,
-            "     SOLVER  {:<20} FROM LINE  {}\n",
-            r.solver.to_ascii_uppercase(),
+            "     SOLVER  {:<20} FROM LINE  {}{location}\n",
+            solver.to_ascii_uppercase(),
             solve.line
         );
         let _ = writeln!(
@@ -287,7 +294,6 @@ impl Runtime<'_> {
         if let Some(gap) = r.gap {
             let _ = writeln!(out, " RELATIVE MIP GAP          {gap:>10.6}");
         }
-        let message = message(r);
         if !message.is_empty() {
             let _ = writeln!(out, " SOLVER MESSAGE            {message}");
         }
@@ -297,6 +303,8 @@ impl Runtime<'_> {
         out.push('\n');
         header(out, "EQUATION");
         let acronyms = &self.program.acronyms;
+        // A row that only its complementarity satisfies is marked as in GAMS.
+        let marked = solve.kind == "mcp" && r.optimal();
         for &i in &rows.order {
             let row = &p.rows[i];
             let (lo, up) = row.bounds();
@@ -308,6 +316,11 @@ impl Runtime<'_> {
                 &rows.text[i],
                 [lo - shift, level, up - shift, dual],
                 acronyms,
+                if marked && row.redefined(&r.reduced) {
+                    " REDEF"
+                } else {
+                    ""
+                },
             );
         }
         out.push('\n');
@@ -321,7 +334,12 @@ impl Runtime<'_> {
                 &columns.text[j],
                 [var.lo, level, var.up, reduced],
                 acronyms,
+                "",
             );
+        }
+        if marked {
+            let count = r.redefined(&solve.kind, p).count();
+            let _ = writeln!(out, "\n**** REPORT SUMMARY : {count:>8}  REDEFINED");
         }
     }
 }

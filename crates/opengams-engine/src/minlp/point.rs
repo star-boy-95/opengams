@@ -1,11 +1,14 @@
 //! Numerical relaxations provide starting points, branching estimates
 //! and marginals. They cannot close a node or establish a global bound.
-use super::{Form, Search, TOL, domain::Span};
+use super::{
+    Form, Search, TOL,
+    domain::{ANY, Span},
+};
 use crate::algebra::{Step, activity};
 use crate::arithmetic::{Op, UNDF};
 use crate::ast::Solve;
 use crate::error::{Result, decided};
-use crate::generate::{Problem, Row};
+use crate::generate::{Column, Problem, Row};
 use crate::nonlinear::System;
 use crate::rational::Q;
 use crate::tape::{Program, enclosure};
@@ -151,10 +154,11 @@ impl Search<'_> {
         p.options.insert("reslim".into(), remaining);
         p.options.insert("iterlim".into(), iterations.into());
         // A subproblem without an answer leaves its box open.
-        let (mut point, finished) = decided(self.interior(&p, &initial, iterations))?
-            .unwrap_or_else(|| (Trial::at(initial.clone()), false));
-        // IPOPT can fail where an augmented Lagrangian does not, as with
-        // a Hessian beyond the range of doubles. A point where IPOPT did
+        let first = decided(self.interior(&p, &initial, iterations))?.flatten();
+        let missing = first.is_none();
+        let (mut point, finished) = first.unwrap_or_else(|| (Trial::at(initial.clone()), false));
+        // IPOPT may be absent, or fail where an augmented Lagrangian does
+        // not, as with a Hessian beyond the range of doubles. A point where IPOPT did
         // finish keeps its prices, which are the more accurate ones.
         if !finished && !self.stopped() {
             let left = (self.iterlim - self.iterations).min(1000);
@@ -167,7 +171,9 @@ impl Search<'_> {
             // A refusal of the second solver leaves the first answer.
             if let Ok(second) = crate::auglag::solve(&p, &stmt) {
                 self.iterations = self.iterations.saturating_add(second.iterations);
-                if second.model_status == 2
+                // Without prices that prove a minimum, as where x**2 =l= 0,
+                // its point is still a better candidate than the start.
+                if (missing || second.model_status == 2)
                     && second.primal.len() == p.cols.len()
                     && second.primal.iter().all(|v| v.is_finite())
                 {
@@ -175,7 +181,11 @@ impl Search<'_> {
                         x: second.primal,
                         duals: second.duals,
                         reduced: second.reduced,
-                        local: Local::Minimum,
+                        local: match second.model_status {
+                            2 => Local::Minimum,
+                            5 => Local::Infeasible,
+                            _ => Local::Unknown,
+                        },
                     };
                 }
             }
@@ -198,14 +208,18 @@ impl Search<'_> {
         Ok(point)
     }
 
-    /// One IPOPT solve, and whether it finished with a point of its own.
-    /// Without a usable result, return the start.
-    fn interior(&mut self, p: &Problem, initial: &[f64], iterations: i32) -> Result<(Trial, bool)> {
+    /// One IPOPT solve, and whether it finished. None without a usable point.
+    fn interior(
+        &mut self,
+        p: &Problem,
+        initial: &[f64],
+        iterations: i32,
+    ) -> Result<Option<(Trial, bool)>> {
         let mut system = System::new(p, self.stmt)?;
         let numerical = system.candidate(p, initial, false);
         self.iterations = self.iterations.saturating_add(system.iterations);
         let Ok(mut c) = numerical else {
-            return Ok((Trial::at(initial.to_vec()), false));
+            return Ok(None);
         };
         let used = system.iterations;
         if matches!(c.status, 1 | 6)
@@ -224,7 +238,7 @@ impl Search<'_> {
         };
         self.iterations = self.iterations.saturating_add(system.iterations - used);
         if c.primal.len() != p.cols.len() || !c.primal.iter().all(|v| v.is_finite()) {
-            return Ok((Trial::at(initial.to_vec()), false));
+            return Ok(None);
         }
         let mut multipliers = c.multipliers.into_iter();
         let duals = p
@@ -250,7 +264,7 @@ impl Search<'_> {
             reduced,
             local,
         };
-        Ok((point, status == 0))
+        Ok(Some((point, status == 0)))
     }
 
     pub(super) fn fixed(&mut self, bounds: &[Span], start: &[f64]) -> Result<Trial> {
@@ -304,32 +318,128 @@ impl Search<'_> {
         Ok(point)
     }
 
-    pub(super) fn accept(&mut self, mut point: Trial, gain: f64) -> bool {
-        let x = &mut point.x;
-        if x.len() != self.p.cols.len() || !x.iter().all(|v| v.is_finite()) {
+    /// The box of the integers of a point.
+    fn leaf(&self, x: &[f64]) -> Vec<Span> {
+        let span = |(v, &a): (&Column, &f64)| {
+            if v.integer {
+                Span::point(a)
+            } else {
+                Span { lo: v.lo, hi: v.up }
+            }
+        };
+        self.p.cols.iter().zip(x).map(span).collect()
+    }
+
+    /// Whether no point with these integers that satisfies the rows without
+    /// a tolerance comes near this value. A row such as x*y =e= 0 can yield
+    /// one. If the rows are not satisfied that well anywhere, it can stand.
+    fn too_good(&self, x: &[f64], value: f64) -> bool {
+        let mut bounds = self.leaf(x);
+        if self.narrow(&mut bounds, 0., 5).is_err() {
             return false;
+        }
+        let near = value + TOL * self.scale();
+        let cutoff = if self.sign > 0. {
+            Span { hi: near, ..ANY }
+        } else {
+            Span { lo: -near, ..ANY }
+        };
+        bounds[0].restrict(cutoff, false).is_err()
+            || self.narrow(&mut bounds, 0., 5).is_err()
+            || self
+                .linear_bound(&bounds, x, -f64::INFINITY, 30)
+                .map_or(true, |(bound, _)| bound > near)
+    }
+
+    /// The point moved into what the rows allow without a tolerance. With
+    /// x**2 =l= 0 that is x = 0, while x = 1e-3 is within the tolerance and
+    /// can have an objective beyond the optimum.
+    fn settled(&self, x: &[f64]) -> Option<Vec<f64>> {
+        if x.len() != self.p.cols.len() {
+            return None;
+        }
+        let mut bounds = self.leaf(x);
+        self.narrow(&mut bounds, 0., 5).ok()?;
+        let mut settled = x.to_vec();
+        let first = usize::from(self.definition.is_some());
+        for ((a, b), v) in settled
+            .iter_mut()
+            .zip(&bounds)
+            .zip(&self.p.cols)
+            .skip(first)
+        {
+            let moved = b.clamp(*a);
+            // Bounds that are rounded outward leave 1e-300 or so for 0.
+            let zero = moved != *a && moved.abs() < 1e-30 && v.lo <= 0. && 0. <= v.up;
+            *a = if zero { 0. } else { moved };
+        }
+        (settled != x).then_some(settled)
+    }
+
+    /// The objective, with the level of its column set by its equation.
+    fn value(&self, x: &mut [f64]) -> Option<f64> {
+        if x.len() != self.p.cols.len() || !x.iter().all(|v| v.is_finite()) {
+            return None;
         }
         if let Some(def) = &self.definition {
             let row = &self.p.rows[def.row];
             for _ in 0..3 {
-                let Some(residual) = row.middle(x) else {
-                    return false;
-                };
-                x[0] -= residual / def.factor;
+                x[0] -= row.middle(x)? / def.factor;
             }
         }
         let value = self.sign * x[0];
-        if !value.is_finite()
-            || self
-                .best
-                .as_ref()
-                .is_some_and(|best| value >= best.value - gain)
-        {
+        value.is_finite().then_some(value)
+    }
+
+    /// The row that sets the objective, and what the last digits of this
+    /// value are worth there. Its column is free and in no other row, so a
+    /// change that small meets the row. The terms do not count: they can
+    /// cancel and be far larger than their sum.
+    pub(super) fn last_digits(&self, value: f64) -> Option<(usize, f64)> {
+        let def = self.definition.as_ref()?;
+        Some((def.row, def.factor.abs() * self.rounding(value)))
+    }
+
+    /// Make a point the incumbent if it satisfies the model and is better.
+    pub(super) fn accept(&mut self, mut point: Trial, gain: f64) -> bool {
+        let better = |value: f64, best: &Option<Incumbent>| {
+            best.as_ref().is_none_or(|best| value < best.value - gain)
+        };
+        let settled = self.settled(&point.x).and_then(|mut x| {
+            let value = self.value(&mut x)?;
+            // A minimum keeps its prices if the tolerance hardly matters.
+            if point.local == Local::Minimum {
+                let gain = value - self.value(&mut point.x.clone())?;
+                if gain.abs() <= TOL * self.scale() {
+                    return None;
+                }
+            }
+            let levels = verify(self.p, &self.graph, &x, self.last_digits(value))?;
+            Some((value, x, levels))
+        });
+        let (value, levels) = if let Some((value, x, levels)) = settled {
+            if !better(value, &self.best) {
+                return false;
+            }
+            // The prices belong to the other point.
+            point = Trial::at(x);
+            (value, levels)
+        } else {
+            let Some(value) = self.value(&mut point.x) else {
+                return false;
+            };
+            if !better(value, &self.best) {
+                return false;
+            }
+            let Some(levels) = verify(self.p, &self.graph, &point.x, self.last_digits(value))
+            else {
+                return false;
+            };
+            (value, levels)
+        };
+        if point.local != Local::Minimum && self.too_good(&point.x, value) {
             return false;
         }
-        let Some(levels) = verify(self.p, &self.graph, x) else {
-            return false;
-        };
         self.best = Some(Incumbent {
             value,
             point,
@@ -407,8 +517,14 @@ pub(super) fn agrees(row: &Row, x: &[f64]) -> bool {
 
 /// Verify the original expression, its collected version, and the actual
 /// solver graph at the same point. No integer tolerance or bound projection
-/// is permitted here. Free rows still have to be defined.
-fn verify(p: &Problem, graph: &Program, x: &[f64]) -> Option<Vec<f64>> {
+/// is permitted here. Free rows still have to be defined. `rounded` is a
+/// row that may also miss by the given rounding of its own free column.
+fn verify(
+    p: &Problem,
+    graph: &Program,
+    x: &[f64],
+    rounded: Option<(usize, f64)>,
+) -> Option<Vec<f64>> {
     if p.cols.len() != x.len()
         || p.cols
             .iter()
@@ -419,7 +535,7 @@ fn verify(p: &Problem, graph: &Program, x: &[f64]) -> Option<Vec<f64>> {
     }
     let mut compiled = graph.enclosures(x)?.into_iter();
     let mut levels = Vec::with_capacity(p.rows.len());
-    for r in &p.rows {
+    for (i, r) in p.rows.iter().enumerate() {
         let original = r.interval(x)?;
         let folded = if r.affine.is_none() {
             Some(enclosure::original(&r.folded, x)?)
@@ -443,7 +559,11 @@ fn verify(p: &Problem, graph: &Program, x: &[f64]) -> Option<Vec<f64>> {
             // Match it here. Opposite free columns can be arbitrarily
             // large and still sum to zero, so a relative test alone can
             // turn an infeasible point into a spurious optimum.
-            let (neg, pos) = (neg.min(TOL), pos.min(TOL));
+            let room = match rounded {
+                Some((row, size)) if row == i => size,
+                _ => 0.,
+            };
+            let (neg, pos) = (neg.min(TOL).max(room), pos.min(TOL).max(room));
             let holds = |[lo, hi]: [f64; 2]| {
                 lo.is_finite()
                     && hi.is_finite()
@@ -509,20 +629,25 @@ mod tests {
         });
         let compile = |p: &Problem| crate::nonlinear::compile(2, &p.rows, 1).unwrap();
         let correct = compile(&p);
-        assert!(verify(&p, &correct, &[4., 2.]).is_some());
+        assert!(verify(&p, &correct, &[4., 2.], None).is_some());
         // A near integer, a wrong objective, and a bound violation are
         // separate failures even when the polynomial is evaluated exactly.
         for point in [[4., 2f64.next_up()], [4.1, 2.], [16., 4.], [f64::NAN, 0.]] {
-            assert!(verify(&p, &correct, &point).is_none());
+            assert!(verify(&p, &correct, &point, None).is_none());
         }
+        // The rounding of a free column counts in its own row only.
+        assert!(verify(&p, &correct, &[4. + 2e-6, 2.], None).is_none());
+        assert!(verify(&p, &correct, &[4. + 2e-6, 2.], Some((0, 3e-6))).is_some());
+        assert!(verify(&p, &correct, &[4. + 2e-6, 2.], Some((0, 1e-6))).is_none());
+        assert!(verify(&p, &correct, &[4. + 2e-6, 2.], Some((1, 3e-6))).is_none());
         let extra = [Number(1.), Binary(Op::Add)];
         p.rows[0].expression.extend(extra);
-        assert!(verify(&p, &correct, &[4., 2.]).is_none());
+        assert!(verify(&p, &correct, &[4., 2.], None).is_none());
         p.rows[0].expression = expression.clone();
         p.rows[0].folded.extend(extra);
-        assert!(verify(&p, &correct, &[4., 2.]).is_none());
+        assert!(verify(&p, &correct, &[4., 2.], None).is_none());
         let stale = compile(&p);
         p.rows[0].folded = expression;
-        assert!(verify(&p, &stale, &[4., 2.]).is_none());
+        assert!(verify(&p, &stale, &[4., 2.], None).is_none());
     }
 }

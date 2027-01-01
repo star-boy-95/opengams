@@ -1,7 +1,8 @@
 //! GAMS extended-range arithmetic. Only the storage and execution layers
 //! interpret the sign of zero and the two distinct NaN payloads.
 use crate::error::{Diagnostic, Result, quoted};
-use crate::source::{Mode, Modes};
+use crate::runtime::Runtime;
+use crate::source::{Mode, Modes, Source};
 use serde_json::{Value, json};
 use std::cmp::Ordering;
 
@@ -39,6 +40,72 @@ pub fn is_na(x: f64) -> bool {
 pub fn truth(x: f64) -> bool {
     x.to_bits() != 0
 }
+/// The guide calls every special value true. In published results of GAMS
+/// "not NA" is true as well, so nobody can say what a program expects. It is
+/// an error only where it decides the result, see `join`.
+pub fn not(x: f64, line: usize) -> Result<f64> {
+    if x.is_nan() {
+        let (what, code) = if is_na(x) { ("NA", 5) } else { ("UNDF", 4) };
+        return Err(Diagnostic {
+            undecided: true,
+            ..Diagnostic::eval(
+                line,
+                format!(
+                    "'not' of {what} decides the result here, and it is not certain what GAMS gives. Treat the missing value apart: if(mapVal(x)={code}, r = 1; else r = not x;); or leave it out in the condition of the index: sum(i$(mapVal(x(i))<>{code}), not x(i))"
+                ),
+            )
+        });
+    }
+    Ok(flag(!truth(x)))
+}
+/// The result of a logical operator that one side settles alone.
+pub(crate) fn settled(op: Op, x: f64, left: bool) -> Option<f64> {
+    match (op, truth(x)) {
+        (Op::And, false) => Some(0.),
+        (Op::Or, true) => Some(1.),
+        (Op::Imp, right) if left != right => Some(1.),
+        _ => None,
+    }
+}
+/// Both sides of an operator, of which one may be undecided. An error of
+/// any other kind counts first.
+pub(crate) fn join(op: Op, a: Result<f64>, b: Result<f64>, line: usize) -> Result<f64> {
+    match (a, b) {
+        (Ok(a), Ok(b)) => binary(op, a, b, line),
+        (Err(why), _) | (_, Err(why)) if !why.undecided => Err(why),
+        (Ok(x), Err(why)) => settled(op, x, true).ok_or(why),
+        (Err(why), Ok(x)) => settled(op, x, false).ok_or(why),
+        (Err(why), Err(_)) => Err(why),
+    }
+}
+/// Conditions tested in order up to the first that is false. That one also
+/// settles the result after an undecided one, unless a random draw is made
+/// on the way: it would be left out if the undecided one were false.
+pub(crate) fn every<T>(
+    rt: &Runtime<'_>,
+    parts: impl IntoIterator<Item = T>,
+    mut test: impl FnMut(T) -> Result<bool>,
+) -> Result<bool> {
+    let mut open: Option<Diagnostic> = None;
+    let mut draws = 0;
+    for part in parts {
+        let found = test(part);
+        if let Some(mut why) = open.take_if(|_| rt.draws() != draws) {
+            why.undecided = false;
+            return Err(why);
+        }
+        match found {
+            Ok(true) => {}
+            Ok(false) => return Ok(false),
+            Err(why) if open.is_none() && !why.undecided => return Err(why),
+            Err(why) => {
+                draws = rt.draws();
+                open.get_or_insert(why);
+            }
+        }
+    }
+    open.map_or(Ok(true), Err)
+}
 pub fn flag(b: bool) -> f64 {
     f64::from(b)
 }
@@ -71,6 +138,20 @@ pub fn number(x: f64) -> Value {
     }
 }
 
+/// A number of the program. Very small ones get the warning of GAMS.
+pub fn constant(text: &str, line: usize, source: &Source, data: bool) -> Result<f64> {
+    let modes = source.modes(line);
+    let x = literal(text, line, modes, data)?;
+    if modes.has(Mode::Digit) && x != 0. && x.abs() <= 1e-275 {
+        let what = format!(
+            "very small exponent in {} (GAMS warning 595)",
+            quoted(text.trim())
+        );
+        source.warn(Diagnostic::parse(line, 0, what));
+    }
+    Ok(x)
+}
+
 pub fn literal(text: &str, line: usize, modes: Modes, data: bool) -> Result<f64> {
     let s = text.trim().to_ascii_lowercase();
     match s.as_str() {
@@ -87,7 +168,14 @@ pub fn literal(text: &str, line: usize, modes: Modes, data: bool) -> Result<f64>
         )),
         "undf" => Ok(UNDF),
         _ => {
-            let invalid = || format!("Invalid numeric literal {}", quoted(text));
+            let invalid = || {
+                let hint = if text.contains(',') {
+                    ". Use a decimal point, for example 1.25."
+                } else {
+                    ""
+                };
+                format!("Invalid numeric literal {}{hint}", quoted(text))
+            };
             let x = s
                 .parse::<f64>()
                 .ok()
@@ -142,7 +230,7 @@ pub use smoothing::Smoothing;
 
 /// Binary data functions which must survive until the written-row
 /// check, even though no variable enters either argument.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum DataFunction {
     Remainder,
     RoundDigits,
@@ -181,7 +269,7 @@ impl DataFunction {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum Op {
     Add,
     Sub,
@@ -467,6 +555,26 @@ pub(crate) fn smooth_min(sine: bool, a: f64, b: f64, mu: f64) -> (f64, [f64; 2],
     )
 }
 
+/// Functions of GAMS that are an error here, but only where they are called.
+pub fn without_support(name: &str) -> bool {
+    matches!(
+        name,
+        "gdow" | "betareg" | "gammareg" | "heapfree" | "heaplimit"
+    )
+}
+
+fn unknown(name: &str, line: usize) -> Diagnostic {
+    let message = match name {
+        "gdow" => "gdow() is not supported: the GAMS documentation does not say which number a day of the week has. mod(floor(d),7) of a serial day number d is 1 on a Monday and 0 on a Sunday".into(),
+        "betareg" | "gammareg" => format!(
+            "{name}() is not supported. Compute the values outside, as with scipy.special in embedded Python code, and read them as a parameter"
+        ),
+        "heapfree" | "heaplimit" => format!("{name} is not supported, as memory has no such limit here. heapSize gives the memory in use"),
+        _ => format!("Unknown built-in function '{name}'"),
+    };
+    Diagnostic::new("EvaluationError", line, 0, message)
+}
+
 /// Whether a function exists and takes this number of arguments.
 pub fn check_arguments(name: &str, count: usize, line: usize) -> Result<()> {
     let (lo, hi) = match name {
@@ -475,14 +583,18 @@ pub fn check_arguments(name: &str, count: usize, line: usize) -> Result<()> {
         "poly" => (4, 22),
         "binomial" => (2, 2),
         "stodclib.pdfnormal" | "stodclib.cdfnormal" | "stodclib.icdfnormal" => (3, 3),
-        "gamma" | "loggamma" | "errorf" | "fact" => (1, 1),
+        "gamma" | "loggamma" | "errorf" | "fact" | "logit" => (1, 1),
+        "beta" | "logbeta" => (2, 2),
         "round" | "slexp" | "sqexp" | "sllog10" | "sqlog10" | "slrec" | "sqrec" => (1, 2),
         "mod" | "power" | "div" | "div0" | "signpower" | "vcpower" | "rpower" | "cvpower"
         | "arctan2" => (2, 2),
         "exp" | "log" | "log10" | "log2" | "sqrt" | "abs" | "sqr" | "sin" | "cos" | "tan"
         | "arcsin" | "arccos" | "arctan" | "sinh" | "cosh" | "tanh" | "sigmoid" | "floor"
         | "ceil" | "trunc" | "frac" | "sign" | "mapval" | "entropy" => (1, 1),
-        _ => return Err(Diagnostic::gap(line, format!("function {name}()"))),
+        _ => match crate::calendar::arguments(name) {
+            Some(n) => (n, n),
+            None => return Err(unknown(name, line)),
+        },
     };
     if !(lo..=hi).contains(&count) {
         let expected = if lo == hi {
@@ -581,6 +693,29 @@ pub fn call(name: &str, args: &[f64], line: usize) -> Result<f64> {
             )));
         }
         "loggamma" => crate::special::log_gamma(a),
+        "beta" | "logbeta" if a <= 0. || b <= 0. => {
+            return Err(error(&format!(
+                "both arguments must be above 0, got {a:?} and {b:?}"
+            )));
+        }
+        "beta" | "logbeta" => {
+            use crate::special::{gamma, log_beta};
+            // The gamma function overflows for large arguments.
+            match name {
+                "beta" if a + b < 150. => gamma(a) / gamma(a + b) * gamma(b),
+                "beta" => log_beta(a, b).exp(),
+                _ => log_beta(a, b),
+            }
+        }
+        "logit" if !(a > 0. && a < 1.) => {
+            return Err(error(&format!(
+                "logit needs an argument between 0 and 1, got {a:?}"
+            )));
+        }
+        "logit" => (a / (1. - a)).ln(),
+        _ if crate::calendar::arguments(name).is_some() => {
+            return crate::calendar::evaluate(name, args, line);
+        }
         "binomial" if !(a > -1. && b > -1. && b < a + 1.) => {
             return Err(error("binomial(n,k) needs n > -1 and -1 < k < n + 1"));
         }
@@ -704,9 +839,13 @@ pub fn call(name: &str, args: &[f64], line: usize) -> Result<f64> {
                         })
             }
         }
-        _ => return Err(Diagnostic::gap(line, format!("function {name}()"))),
+        _ => return Err(unknown(name, line)),
     };
     if y.is_nan() {
+        // Their sums and products of infinities are undefined, not an error.
+        if matches!(name, "poly" | "binomial") {
+            return Ok(UNDF);
+        }
         return Err(error("math domain error"));
     }
     if y.is_infinite() && args.iter().all(|a| a.is_finite()) {
@@ -741,6 +880,13 @@ mod tests {
     #[test]
     fn numeric_polynomial_distance_and_cross_entropy() {
         assert_eq!(call("poly", &[2., 1., 2., 3.], 7).unwrap(), 17.);
+        let why = call("gyears", &[1.], 7).unwrap_err();
+        assert_eq!(why.message, "Unknown built-in function 'gyears'");
+        // Infinite arguments leave them undefined.
+        for (name, args) in [("poly", &[INF, 0., 1., 1.][..]), ("binomial", &[INF, 2.])] {
+            let value = call(name, args, 7).unwrap();
+            assert_eq!(value.to_bits(), UNDF.to_bits());
+        }
         assert_eq!(call("edist", &[3., 4.], 7).unwrap(), 5.);
         assert_eq!(call("centropy", &[2., 4.], 7).unwrap(), 2. * 0.5f64.ln());
         assert_eq!(call("centropy", &[0., 2., 0.], 7).unwrap(), 0.);

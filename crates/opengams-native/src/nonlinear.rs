@@ -1,6 +1,7 @@
 //! Checked problem layout and a solver-independent callback interface.
 //! Bounds and derivatives refer to the unscaled rows given to IPOPT.
 use crate::Result;
+use std::ffi::CString;
 
 #[derive(Default, Debug)]
 pub struct Problem {
@@ -8,16 +9,48 @@ pub struct Problem {
     pub upper: Vec<f64>,
     pub row_lower: Vec<f64>,
     pub row_upper: Vec<f64>,
+    /// Linear cost (column, coefficient), or use the evaluator for the cost.
     pub objective: Option<(usize, f64)>,
     pub jacobian: Vec<[i32; 2]>,
     /// Lower triangle only. Repeated entries are summed by IPOPT.
     pub hessian: Vec<[i32; 2]>,
+    /// The caller's own options. They come after the usual ones.
+    pub settings: Vec<(CString, Setting)>,
 }
+
+/// IPOPT wants the type that belongs to an option.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Setting {
+    Text(CString),
+    Integer(i32),
+    Number(f64),
+}
+
+/// The status of a search that has ended at the rounding of its levels.
+/// IPOPT would go on, and can leave the solution again for good.
+pub const AT_ROUNDING: i32 = 100;
 
 pub trait Evaluate {
     fn constraints(&mut self, x: &[f64], values: &mut [f64]) -> bool;
     fn jacobian(&mut self, x: &[f64], values: &mut [f64]) -> bool;
-    // The objective is linear and contributes nothing to this matrix.
+    /// When no linear objective is given the problem is a feasibility
+    /// search, unless this evaluator supplies the objective directly.
+    fn cost(&mut self, _x: &[f64]) -> Option<f64> {
+        Some(0.)
+    }
+    fn gradient(&mut self, _x: &[f64], _out: &mut [f64]) -> bool {
+        true // the caller starts with zeros
+    }
+    /// IPOPT scales the objective separately from the rows.
+    fn lagrangian(
+        &mut self,
+        x: &[f64],
+        _factor: f64,
+        multipliers: &[f64],
+        values: &mut [f64],
+    ) -> bool {
+        self.hessian(x, multipliers, values)
+    }
     fn hessian(&mut self, x: &[f64], multipliers: &[f64], values: &mut [f64]) -> bool;
 }
 
@@ -28,8 +61,13 @@ pub struct Options {
     pub bound_relax: f64,
     /// Preserve a near-bound point during independent confirmation.
     pub near_bound: bool,
+    /// End a feasibility retry if IPOPT stays in restoration without progress.
+    pub stop_stalled_restoration: bool,
     pub local: bool,
     pub strict: bool,
+    /// End with [`AT_ROUNDING`] where only rounding keeps the rows from
+    /// their absolute tolerance.
+    pub hand_over: bool,
     pub tol: f64,
     pub constr_viol_tol: f64,
 }
@@ -40,8 +78,10 @@ impl Default for Options {
             seconds: 60.,
             bound_relax: 1e-10,
             near_bound: false,
+            stop_stalled_restoration: false,
             local: false,
             strict: false,
+            hand_over: false,
             tol: 1e-9,
             constr_viol_tol: 1e-7,
         }
@@ -72,6 +112,19 @@ pub fn ready() -> Result<()> {
     #[cfg(not(any(unix, windows)))]
     {
         Err("IPOPT is not supported on this system")
+    }
+}
+
+/// Whether IPOPT takes an option of the caller.
+pub fn accepts(name: CString, value: Setting) -> Result<bool> {
+    #[cfg(any(unix, windows))]
+    {
+        crate::ipopt::accepts((name, value))
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        let _ = (name, value);
+        ready().map(|_| false)
     }
 }
 
@@ -171,6 +224,7 @@ mod tests {
             row_upper: vec![0.],
             jacobian: vec![[0, 0], [0, 1]],
             hessian: vec![[0, 0]],
+            settings: vec![],
         }
     }
 

@@ -3,14 +3,15 @@
 from __future__ import annotations
 
 import math
+import os
 from itertools import chain, groupby
 from typing import Any, Mapping, Optional, Sequence, TypeVar
 
 from opengams._version import __version__
 from opengams.gdx.model import is_eps, is_na
-from opengams.ir import EqSense, EquationIR, ModelStatus, SolveStatus, VariableIR, distinct, quoted_label
+from opengams.ir import EqSense, EquationIR, ModelStatus, ProblemType, SolveStatus, VariableIR, distinct, quoted_label
 from opengams.lang.arith import acronym_number
-from opengams.lang.runtime import DisplayRecord, ExecutionContext, SolveRecord
+from opengams.lang.context import DisplayRecord, ExecutionContext, SolveRecord
 
 _Single = TypeVar("_Single", VariableIR, EquationIR)
 
@@ -98,6 +99,21 @@ def _format_eq_expr(eq: Any, var_names: list[str]) -> str:
     return expr_txt
 
 
+def _location(record: DisplayRecord | SolveRecord) -> str:
+    if record.origin:
+        file, line, included = record.origin
+        if included or line != record.line:
+            if file and os.path.isabs(file):
+                file = os.path.basename(file)
+            return f" [{file or '<source>'}:{line}]"
+    return ""
+
+
+def _lines(record: DisplayRecord | SolveRecord) -> dict:
+    file, line, _ = record.origin or (None, record.line, False)
+    return {"line": record.line, "source_file": file, "source_line": line}
+
+
 def generate_listing(
     ctx: ExecutionContext, max_eq_preview: int = 50, displays: Optional[list[list[str]]] = None
 ) -> str:
@@ -111,6 +127,7 @@ def generate_listing(
     lines.append("=" * 78)
     lines.append("")
 
+    lines.extend(line for msg in ctx.log for line in msg.splitlines() if line.startswith("gdxxrw: warning:"))
     for idx, sr in enumerate(ctx.solves, start=1):
         lines.extend(_format_solve_record(sr, ctx, idx, max_eq_preview))
 
@@ -126,13 +143,13 @@ def _format_solve_record(
     solve_num: int,
     max_eq_preview: int,
 ) -> list[str]:
-    prob = sr.problem
+    prob = sr.look()
     res = sr.result
     lines: list[str] = []
     var_names, eq_names = ctx.full_names(prob.variables), ctx.full_names(prob.equations)
     equations = _in_order(ctx, prob.equations)
 
-    lines.append(f"---- Equation Listing   SOLVE #{solve_num} {prob.model_name.upper()} (line {sr.line})")
+    lines.append(f"---- Equation Listing   SOLVE #{solve_num} {prob.model_name.upper()} (line {sr.line}){_location(sr)}")
     lines.append("")
     shown = 0
     cur_block = None
@@ -168,7 +185,7 @@ def _format_solve_record(
     else:
         lines.append(f"     MODEL   {model}")
         lines.append(f"     TYPE    {prob.problem_type.value.upper()}")
-    lines.append(f"     SOLVER  {res.solver_name.upper():<20} FROM LINE  {sr.line}")
+    lines.append(f"     SOLVER  {res.solver_name.upper():<20} FROM LINE  {sr.line}{_location(sr)}")
     lines.append("")
     lines.append(f"**** SOLVER STATUS     {SOLVE_STATUS_LABELS.get(res.solve_status, str(res.solve_status))}")
     lines.append(f"**** MODEL STATUS      {MODEL_STATUS_LABELS.get(res.model_status, str(res.model_status))}")
@@ -191,6 +208,7 @@ def _format_solve_record(
     # Equations solution report
     lines.append(f"{'EQUATION':<28} {'LOWER':>12} {'LEVEL':>12} {'UPPER':>12} {'MARGINAL':>12}")
     lines.append("-" * 78)
+    redefined = set(res.redefined)
     for eq in equations:
         if eq.sense == EqSense.EQ:
             lo, up = eq.rhs - eq.level_shift, eq.rhs - eq.level_shift
@@ -204,7 +222,7 @@ def _format_solve_record(
         mrg = res.duals[eq.row] if eq.row < len(res.duals) else 0.0
         lines.append(
             f"{eq_names[eq.row]:<28} {_cell(lo, ctx.acronyms):>12} {_cell(lvl, ctx.acronyms):>12} "
-            f"{_cell(up, ctx.acronyms):>12} {_cell(mrg, ctx.acronyms):>12}"
+            f"{_cell(up, ctx.acronyms):>12} {_cell(mrg, ctx.acronyms):>12}{' REDEF' if eq.row in redefined else ''}"
         )
     lines.append("")
 
@@ -219,6 +237,8 @@ def _format_solve_record(
             f"{_cell(v.upper, ctx.acronyms):>12} {_cell(mrg, ctx.acronyms):>12}"
         )
     lines.append("")
+    if prob.problem_type == ProblemType.MCP and res.has_feasible_solution:
+        lines += [f"**** REPORT SUMMARY : {len(redefined):>8}  REDEFINED", ""]
     return lines
 
 
@@ -242,7 +262,7 @@ def _format_displays(ctx: ExecutionContext) -> list[list[str]]:
             out[-1] += ["", ""]
         elif before and not now == before == "scalar":
             out[-1].append("")
-        out.append([(prefix + shown).rstrip()])
+        out.append([(prefix + shown).rstrip() + (_location(rec) if prefix.strip() else "")])
         if now == "data":
             out[-1] += ["", *_format_data(ctx, rec)]
         before = now
@@ -409,7 +429,7 @@ def context_to_dict(ctx: ExecutionContext) -> dict[str, Any]:
 
     solves_out = []
     for sr in ctx.solves:
-        prob = sr.problem
+        prob = sr.look()
         res = sr.result
         var_names, eq_names = ctx.full_names(prob.variables), ctx.full_names(prob.equations)
         var_rows = []
@@ -447,7 +467,7 @@ def context_to_dict(ctx: ExecutionContext) -> dict[str, Any]:
             })
 
         solves_out.append({
-            "line": sr.line,
+            **_lines(sr),
             "model": _name(prob.model_name),
             "type": prob.problem_type.value.upper(),
             "sense": prob.sense.value,
@@ -486,7 +506,7 @@ def context_to_dict(ctx: ExecutionContext) -> dict[str, Any]:
             data_val = _safe_float(d.data)
         else:
             data_val = d.data
-        displays_out.append({"line": d.line, "label": _label(ctx, d), "dim": d.dim, "data": data_val, "text": "\n".join(shown).rstrip()})
+        displays_out.append({**_lines(d), "label": _label(ctx, d), "dim": d.dim, "data": data_val, "text": "\n".join(shown).rstrip()})
 
     return {
         "title": ctx.title,

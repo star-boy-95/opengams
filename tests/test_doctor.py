@@ -33,6 +33,7 @@ from opengams.gdx.binary import write_gdx
 from opengams.gdx.model import GdxSymbol
 from opengams.ir import ModelStatus, SolveResult, SolveStatus
 
+
 _DiskUsage = namedtuple("usage", ["total", "used", "free"])
 _HEALTHY_DISK = _DiskUsage(total=100 * 1024**3, used=20 * 1024**3, free=80 * 1024**3)
 _LOW_DISK = _DiskUsage(total=10 * 1024**3, used=9900 * 1024**2, free=100 * 1024**2)
@@ -71,6 +72,10 @@ class TestDoctorDiagnostics(unittest.TestCase):
         with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
             code = cli_main(argv)
         return code, out.getvalue(), err.getvalue()
+
+    def test_cge_install_hint_below_status(self):
+        report = DoctorReport([CheckResult("openpyxl", "warn", "missing")], True, False, {}, 0)
+        self.assertIn('pip install "opengams[ipopt,excel]"', report.format_text().splitlines()[3])
 
     def test_healthy_run_with_builtin_lp_smoke_and_no_stray_files(self) -> None:
         fake_openpyxl = _fake_module("openpyxl", __version__="3.1.5")
@@ -557,7 +562,7 @@ class TestGdxxrwExcelFailFast(unittest.TestCase):
         before_snap = _snapshot_tree(self.tmp_dir)
 
         with mock.patch.dict(sys.modules, {"openpyxl": None}):
-            with self.assertRaisesRegex(OpenGAMSError, r"pip install opengams\[excel\]"):
+            with self.assertRaisesRegex(OpenGAMSError, r'pip install "opengams\[excel\]"'):
                 excel.run_gdxxrw("gdxxrw input.gdx o=template.xlsx par=p rng=Sheet1!A1 rdim=1", str(self.tmp_dir))
 
         self.assertEqual(template.read_bytes(), sentinel)
@@ -568,7 +573,7 @@ class TestGdxxrwExcelFailFast(unittest.TestCase):
         before_snap = _snapshot_tree(self.tmp_dir)
 
         with mock.patch.dict(sys.modules, {"openpyxl": None}):
-            with self.assertRaisesRegex(OpenGAMSError, r"pip install opengams\[excel\]"):
+            with self.assertRaisesRegex(OpenGAMSError, r'pip install "opengams\[excel\]"'):
                 excel.run_gdxxrw("gdxxrw input.gdx o=brand_new.xlsx par=p rng=Sheet1!A1 rdim=1", str(self.tmp_dir))
 
         self.assertFalse((self.tmp_dir / "brand_new.xlsx").exists())
@@ -580,7 +585,7 @@ class TestGdxxrwExcelFailFast(unittest.TestCase):
         before_snap = _snapshot_tree(self.tmp_dir)
 
         with mock.patch.dict(sys.modules, {"openpyxl": None}):
-            with self.assertRaisesRegex(OpenGAMSError, r"pip install opengams\[excel\]"):
+            with self.assertRaisesRegex(OpenGAMSError, r'pip install "opengams\[excel\]"'):
                 excel.run_gdxxrw("gdxxrw source.xlsx o=output.gdx par=p rng=Sheet1!A1 rdim=1", str(self.tmp_dir))
 
         self.assertFalse((self.tmp_dir / "output.gdx").exists())
@@ -595,13 +600,13 @@ class TestGdxxrwExcelFailFast(unittest.TestCase):
         before_snap = _snapshot_tree(self.tmp_dir)
 
         with mock.patch.dict(sys.modules, {"openpyxl": None}):
-            with self.assertRaisesRegex(OpenGAMSError, r"pip install opengams\[excel\]"):
+            with self.assertRaisesRegex(OpenGAMSError, r'pip install "opengams\[excel\]"'):
                 excel.overlay(str(existing), [(sym, "Sheet1!A1", 1)])
-            with self.assertRaisesRegex(OpenGAMSError, r"pip install opengams\[excel\]"):
+            with self.assertRaisesRegex(OpenGAMSError, r'pip install "opengams\[excel\]"'):
                 excel.put_cells(str(existing), [("Sheet1", 1, 1, "hello")])
-            with self.assertRaisesRegex(OpenGAMSError, r"pip install opengams\[excel\]"):
+            with self.assertRaisesRegex(OpenGAMSError, r'pip install "opengams\[excel\]"'):
                 excel.overlay(str(self.tmp_dir / "new_overlay.xlsx"), [(sym, "Sheet1!A1", 1)])
-            with self.assertRaisesRegex(OpenGAMSError, r"pip install opengams\[excel\]"):
+            with self.assertRaisesRegex(OpenGAMSError, r'pip install "opengams\[excel\]"'):
                 excel.put_cells(str(self.tmp_dir / "new_put.xlsx"), [("Sheet1", 1, 1, "hello")])
 
         self.assertEqual(existing.read_bytes(), sentinel)

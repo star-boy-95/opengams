@@ -1,11 +1,17 @@
-# Optional whole-program engine
+# Whole-program engine
 
-The pure Python wheel remains independent. Install the matching
-`opengams-fast` wheel to enable Rust. Once the wheels are published,
-`pip install "opengams[fast]"` will install the pair. For nonlinear models
-also install `opengams-ipopt` or configure your own IPOPT library.
-Use `OPENGAMS_BACKEND=rust` for explicit native execution. Python remains
-the default even if the extension is installed.
+`opengams` depends on `opengams-fast` of the same version, and the other way
+round. `opengams-fast` has a wheel with the engine for each supported system
+and one for all others (`without_engine.py`), whose import fails with the
+reason. The pure Python package also works alone, without the engine. For
+nonlinear models also install `opengams-ipopt` or configure your own IPOPT
+library. Without `OPENGAMS_BACKEND`, `auto` holds, but a missing engine is not
+mentioned. Use `OPENGAMS_BACKEND=rust` to run in Rust only.
+
+To install from a checkout before `opengams-fast` of its version is published,
+write the wheel without an engine and point pip to it:
+`python packages/opengams-fast/without_engine.py dist` and
+`pip install --find-links dist .`
 
 ## How `auto` chooses
 
@@ -35,13 +41,13 @@ Commands and embedded code run only with `--allow-exec` or
 the source, in an included file or appear after a substitution.
 
 Python runs the program from the start if the engine is missing or does not fit,
-if a Python callback takes part in the solves, if the program continues one
-that ran in Python, or if an input cannot be passed on, such as an infinite
+if the program continues one that ran in Python, or if an input cannot be passed on, such as an infinite
 parameter override. Pass and solver limits apply to each attempt.
 
-A `GAMSRuntime` whose program ran in Rust refuses a further program in every
-mode. Its context has no definitions of equations, no random stream and no
-open files, and running the first program again could repeat commands.
+A `GAMSRuntime` whose program ran in Rust stays with Rust, in every mode.
+Python would lack the definitions of the equations and the random stream,
+and running the first program again could repeat commands. A gap in a later
+program is therefore an error.
 
 With `OPENGAMS_BACKEND=rust` a gap is always an error. Files are restored
 in the same way if no command has run.
@@ -65,12 +71,91 @@ or package path replaces the cached child. A forked process never uses or
 terminates its parent's worker.
 
 The parent creates one private temporary folder for each worker and passes
-it on. The engine keeps its copies and `%gams.scrdir%` there. The parent
+it on. The engine keeps its copies there. The parent
 removes the folder after the worker has ended, also after Ctrl+C. The
 worker removes it if the parent is gone. It stays only if both are killed
 at the same moment.
 
-## ABI 5
+## Programs that go on from a context
+
+The engine keeps nothing between two programs. The option `context` holds
+the symbols, options and models of `rt.ctx`, so changes made in Python and
+copies of a runtime need no special care. Its field `carry` is a block that
+the engine returned with the earlier program and that only the engine
+reads: definitions of equations, random stream, put file settings, counters
+and what a snapshot does not show about a symbol. The new reply describes
+the whole state; displays, solves and log lines are those of the new
+program, and Python appends them.
+
+The text of a later program is read as if it followed the earlier ones.
+Its labels come after theirs, in the order of the text.
+
+## Functions of the caller
+
+With the option `callbacks`, the engine sends each generated model
+(`solve`) and each finished solve (`record`) to the host and waits. Each answer has a
+number, which returns as `asked` in the record of that solve. For a solve in
+the background the request has its number (`background`) and the `limit` of
+solves at the same time. The host replies at once and solves in its own
+threads. The engine then asks for what has ended (`{"answers":seconds}`, or
+`null` at the end of the program), or for the same solve once more (`again`),
+or drops one (`forget`). Meanwhile the host cannot ask for the state. These
+requests do not need `allow_exec`: the program cannot name or trigger
+them. While the host serves one, it can ask for the state with
+`{"get":"*"}`. An error of the function ends the program, and Python raises
+the original exception. The first call makes the file changes final.
+
+## Finished models
+
+`opengams.api` and `solve_problem` pass a finished model on as a program:
+column j is the variable `vj`, row i the scalar equation `ri`. Bounds, levels
+and types travel in `context`, so no number is rounded in text. Python then
+puts the reply back in the order of the model and the user's names into the
+messages. Both pass the equations as they were written, so the engine checks
+the result on those. `solve_problem` takes the finished row instead if the two
+no longer agree, because somebody has changed it.
+
+A finished row that the engine sends has `written`, the steps of left minus
+right side before terms were collected, only if collecting them may have
+changed something: constants or slopes that cancel, a variable that vanishes,
+a function of constants. It becomes `EquationIR.exact`.
+
+## ABI 6
+
+ABI 6 adds `export`, `callbacks` and `context` to the options, and `export`
+and `carry` to the reply. With an error, `results_read` lists the models whose
+results the failed statement read. MANAGE needs it to explain an `abort`.
+`messages` holds what the program says to the user (`$log`, `put_utility`,
+records left out). A host that passes `say`, a function for one text and
+whether it is a warning, gets each message while the program runs, and then
+the reply has no `messages`. Some warnings are only for `say` and not in the
+program's log, such as the one about a substitute solver, which also starts
+the `message` of the solve. MANAGE sets `annual_retry`: an annual model that
+fails twice in a row gets one more attempt with a stricter IPOPT, and the
+report has its iterations and model status as `ipopt_retry`.
+With the output `summary` and `listing`, the engine writes the listing itself
+and sends no symbols; `params` lists the names of the parameters if the job
+has `param_overrides`. `opengams run` works like this unless JSON or GDX
+output is wanted. `ipopt_options` holds pairs of name and value for IPOPT; a
+JSON integer, number or text decides the type. The option `scratch` names
+the caller's folder for `%gams.scrdir%`, which later programs can still read.
+
+A host that passes `solved`, a function for one JSON text, gets the record of
+each solve with the output `detailed` as soon as it exists, and the reply lacks
+them. Python keeps them compressed and builds a problem when somebody reads it.
+It works with and without `say`. Without `keep_solves`, the engine makes no such
+records and keeps displays only until they are in the listing. If a listing exceeds
+1 MB, `listing` is not a text but four parts: solves, more solves, displays,
+more displays. The first of each pair is the name and `size` of a file in the
+folder `running` of the worker's temporary folder, the other one the text that
+follows. The caller reads the files before the next job.
+
+With the option `packed` the records of a symbol are not nested lists but `count`, `keys` (the
+label numbers of all keys, u32) and `values` (f64), both little-endian and
+base64. EPS is -0.0, and NA is told from UNDF by its bits. A set has `texts`,
+pairs of record number and text, in place of `values`. The numbers count in
+`labels`, or in `folded` if the program has read labels that `labels` does not
+list. Keys of different length, displays and solves remain nested lists.
 
 Jobs pass `undo` to have their file changes taken back. The reply to an
 unsupported job has `restart` set if the folder is as before. Older wheels
@@ -99,14 +184,12 @@ exchange function. It calls opengams_engine::run once. Detailed responses
 include ordered records, special numbers, original locations, generated
 columns, linear terms and flat nonlinear instructions per solve. Python
 rebuilds ExecutionContext and uses its ordinary listing and export code.
-No solver callback or borrowed pointer crosses the ABI. A trusted host
+No borrowed pointer crosses the ABI. A trusted host
 can request symbols while servicing an embedded block. The worker owns
 the current directory, IPOPT environment and stdout redirection. MANAGE
 passes SAM convergence settings and delivers progress when the step
-returns. Custom solve callbacks and continuing runtimes require Python.
-CLI LP/MPS export uses Python's parsed program to determine whether it
-must solve first. It executes that same program to avoid repeating any
-preprocessor commands. CLI run, check and JSON export use the dispatcher.
+returns. LP/MPS export solves only if a later statement can depend on a
+result. CLI run, check and every export use the dispatcher.
 
 ## Building and verification
 
@@ -115,10 +198,10 @@ CMake, a C++ compiler and maturin 1.x. The script checks the highspy source
 digest and builds static MIT HiGHS 1.16.1 with 32-bit indices and no zlib
 dependency. The wheel contains license notices and a dependency inventory.
 The CI targets are glibc 2.28 on x86-64 and AArch64, macOS 14 on ARM64,
-and Windows x64 with MSVC. A single cp310-abi3 wheel serves standard
+macOS 11 on x86-64 and Windows x64 with MSVC. A single cp310-abi3 wheel serves standard
 CPython 3.10 and later on each target.
 
-All four wheels ship GMP 6.3.0 and MPFR 4.2.2 from digest-pinned
+All five wheels ship GMP 6.3.0 and MPFR 4.2.2 from digest-pinned
 gmpy2 2.3.2 wheels. The libraries stay separate in opengams_fast/_libs.
 Replace them with ABI-compatible files of the same names to use a
 modified version. The binding requires 64-bit limbs and C long for

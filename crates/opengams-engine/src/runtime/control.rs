@@ -57,9 +57,7 @@ impl Runtime<'_> {
                 message,
                 items,
             } => {
-                if self.options.check_only && !self.solves.is_empty()
-                    || !self.all(conditions, env)?
-                {
+                if self.check_only && self.solved > 0 || !self.all(conditions, env)? {
                     return Ok(());
                 }
                 let mut words = Vec::new();
@@ -69,7 +67,7 @@ impl Runtime<'_> {
                 {
                     words.push(s.as_str());
                     if *normal && !s.is_empty() {
-                        self.displays.push(super::display::message(line, s));
+                        self.keep_display(super::display::message(line, s));
                     }
                 }
                 self.display_items(line, items, env)?;
@@ -167,21 +165,11 @@ impl Runtime<'_> {
             .get("forlim")
             .copied()
             .or_else(|| {
-                self.options
-                    .gams_args
-                    .as_ref()?
-                    .iter()
-                    .find_map(|(key, value)| {
-                        // A double dash introduces a preprocessor definition.
-                        if !key
-                            .strip_prefix('-')
-                            .unwrap_or(key)
-                            .eq_ignore_ascii_case("forlim")
-                        {
-                            return None;
-                        }
-                        value.trim().parse::<f64>().ok().filter(|x| *x >= 0.)
-                    })
+                crate::source::call::value(self.options, "forlim")?
+                    .trim()
+                    .parse::<f64>()
+                    .ok()
+                    .filter(|x| *x >= 0.)
             })
             .unwrap_or(f64::INFINITY);
         // A call option may be fractional. Repeat compares the number of

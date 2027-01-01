@@ -52,8 +52,9 @@ from opengams.ir import (
     verify_primal_feasibility,
 )
 from opengams.lang.ad import NLBinOp, NLConst, NLNode, NLVar
+from opengams.lang.context import SolveRecord
 from opengams.lang.external import read_source
-from opengams.lang.runtime import ExecutionContext, GAMSRuntime, SolveRecord
+from opengams.lang.session import Runtime
 from opengams.manage.checks import _evaluate_record, superseded_solves
 from opengams.manage.custom_sam import SMALL_FORM, SamIssue, SamValidationReport, read_base_year, validate_sam_workbook
 from opengams.manage.provenance import (
@@ -80,16 +81,6 @@ from opengams.manage.trust import (
 from opengams.manage.setup import sha256_file, shock_files
 from opengams.manage.workers import Workers, hold_run
 from opengams.manage.xml_settings import STEP_GLOBALS, loads_manage_toml, sanitize_gams_value
-from opengams.solvers.base import remaining
-from opengams.solvers.ipopt import strict_retry_options
-from opengams.solvers.registry import (
-    DEFAULT_REGISTRY,
-    IPOPT_STANDS_IN_FOR,
-    OTHER_LP_SOLVERS,
-    OTHER_MINLP_SOLVERS,
-    PROPRIETARY_MCP_SOLVERS,
-    solve_problem,
-)
 
 STATE_FILENAME = "state.json"
 SENSITIVITY_FILENAME = "sam_sensitivity.json"
@@ -737,6 +728,11 @@ def check_sam_for_model(
     if any(issue.code in ("file_not_found", "unreadable_workbook") for issue in report.issues):
         return report
     if report.workbook_type == "manage_bridge" and (model is None or _model_references_global(model, "bridgeFile")):
+        if Path(sam_path).suffix.lower() == ".xls":
+            report.issues.append(SamIssue("error", "bridge_format", "Workbook", Path(sam_path).name,
+                                          message="The MANAGE-WB bridge expects .xlsx.",
+                                          suggestion="Use Save As in Excel to convert it."))
+            report.valid = False
         return report
     if model is not None and _model_references_global(model, "samFile"):
         return report
@@ -767,9 +763,9 @@ def _validate_and_classify_sam(sam_path: Path, project: _ResolvedProject) -> tup
     Raises :class:`RunnerError` if the workbook is invalid or incompatible with the model.
     """
     model_dir, suffix = project.model_dir, sam_path.suffix.lower()
-    if suffix not in {".xlsx", ".gdx"}:
+    if suffix not in {".xls", ".xlsx", ".gdx"}:
         raise RunnerError(
-            f"Unsupported custom SAM format {sam_path.name!r}: expected an .xlsx workbook or .gdx file."
+            f"Unsupported custom SAM format {sam_path.name!r}: expected an .xls or .xlsx workbook or a .gdx file."
         )
     if suffix == ".gdx":
         if not _model_references_global(model_dir, "samFile"):
@@ -852,8 +848,21 @@ def _pick(name: str, known: Sequence[str], what: str, where: str) -> str:
     raise RunnerError(f"There is no {what} {name!r}.{hint} Available: {', '.join(known)}. {where}")
 
 
+def solve_problem(problem: OptimizationProblem, solver_name: Optional[str] = None) -> SolveResult:
+    """Solve a model of a step that the Python engine runs."""
+    from opengams.solvers.registry import DEFAULT_REGISTRY
+
+    return DEFAULT_REGISTRY.solve(problem, solver_name)
+
+
 def _check_solver_name(name: str, setting: str) -> None:
-    if not name or name.lower() == "auto" or any(
+    if not name or name.lower() == "auto":
+        return
+    from opengams.solvers.registry import (
+        DEFAULT_REGISTRY, IPOPT_STANDS_IN_FOR, OTHER_LP_SOLVERS, OTHER_MINLP_SOLVERS, PROPRIETARY_MCP_SOLVERS,
+    )
+
+    if any(
         name.lower() in names for names in (IPOPT_STANDS_IN_FOR, OTHER_LP_SOLVERS, OTHER_MINLP_SOLVERS, PROPRIETARY_MCP_SOLVERS)
     ):
         return
@@ -1286,6 +1295,10 @@ def _failed_solve(solves: Sequence[Mapping[str, Any]], read: Optional[set[str]] 
     return None
 
 
+def _retry_note(iterations: int, status: ModelStatus) -> str:
+    return f"Additional IPOPT attempt used {iterations} iterations ({status.name})."
+
+
 def _solver_report(problem: OptimizationProblem, result: SolveResult, sam: Optional[str]) -> str:
     gap = None
     if result.primal and len(result.primal) == problem.num_vars and problem.problem_type != ProblemType.MCP:
@@ -1321,7 +1334,7 @@ def _solver_advice(
         fact += f"\nThe largest gap was in equation {gap[1]} ({amount} in model units)."
         if not steps:
             steps.append("You could check the inputs and starting values for this equation.")
-    if sam and sam.lower().endswith(".xlsx"):
+    if sam and sam.lower().endswith((".xlsx", ".xls")):
         from opengams.cli import _command_line
 
         command = _command_line(["opengams", "manage", "sam-check", sam])
@@ -1498,12 +1511,15 @@ def _execute_step(
                 and 200 <= int(problem.options.get("iterlim", 100000)) < 1000  # type: ignore[call-overload]
                 and constant_objective(problem) is not None
             ):
+                from opengams.solvers.base import remaining
+                from opengams.solvers.ipopt import strict_retry_options
+
                 # Keep the full annual solve intact. Only the time budget carries over.
                 options = {**effective_problem.options, **strict_retry_options(effective_problem)}
                 extra = remaining(replace(effective_problem, options=options), started, 0)
                 if extra is not None:
                     other = solve_problem(extra, solver_name="ipopt")
-                    retry_note = f"Additional IPOPT attempt used {other.iterations} iterations ({other.model_status.name})."
+                    retry_note = _retry_note(other.iterations, other.model_status)
                     res = replace(other if other.is_optimal else res, iterations=res.iterations + other.iterations,
                                   solve_time=res.solve_time + other.solve_time)
 
@@ -1560,10 +1576,14 @@ def _execute_step(
             ),
         )
 
+    retry_lines: list[str] = []
+
     def native_report(summary: dict[str, Any]) -> None:
         # Keep the engine's residuals measured against the original rows.
         model, year = summary["model_name"], summary["year"]
         _started(model, year)
+        if summary.pop("background", False):
+            background.add(model)
         gap = summary.pop("equation_gap", None)
         model_status, solve_status = ModelStatus(summary["model_status_code"]), SolveStatus(summary["solve_status_code"])
         summary.update(
@@ -1576,6 +1596,9 @@ def _execute_step(
         if not _evaluate_record(summary)[0]:
             reports[id(summary)] = _solver_advice(
                 solve_status, model_status, summary["message"], summary["has_feasible_solution"], gap, own_sam)
+        if retry := summary.pop("ipopt_retry", None):
+            summary["ipopt_retry"] = note = _retry_note(retry[0], ModelStatus(retry[1]))
+            retry_lines.append(f"[{step_name}] {model} ({year}) {note}")
         collected_solves.append(summary)
         solve_summaries.append(summary)
         _completed(model, summary["model_status"], year)
@@ -1591,7 +1614,7 @@ def _execute_step(
         solve_summaries.append(summary)
 
     forced_solver = solver if solver and solver.lower() != "auto" else None
-    rt = GAMSRuntime(
+    rt = Runtime(
         solve_callback=_solve_hook,
         record_solve=record_solve,
         forced_solver=forced_solver,
@@ -1607,22 +1630,22 @@ def _execute_step(
 
     source = read_source(str(entry_path))
     try:
-        from opengams._backend import run
+        from opengams._backend import choice, run
 
-        if custom_solve_wrapper is None and os.environ.get("OPENGAMS_BACKEND", "").strip().lower() in ("auto", "rust"):
+        if custom_solve_wrapper is None and choice() != "python":
             targets = ("*",) if step_name == "data" else ("hpd", "sam", "sambal", "sam_balance")
             ctx = run(rt, source, on_report=native_report, manage_targets={
                 name: {"tol": project.sam_tol, "constr_viol_tol": project.sam_constr_viol_tol}
                 for name in targets
-            })
+            }, annual_retry=step_kind != "data")
             if ctx is None:  # the reason has been printed
-                ctx = rt.run_in_python(source)
+                ctx = rt.take_over(source)
         else:
             ctx = rt.run_source(source)
     except BaseException as exc:
         wall = time.perf_counter() - step_started
         if isinstance(exc, EvaluationError):
-            if exc.message.startswith("Aborted:") and (why := explain(rt.model_results_read)):
+            if exc.message.startswith("Aborted:") and (why := explain(rt.model_results_read())):
                 exc.args = (f"{exc}\n{why}",)
             elif (not own_sam and re.fullmatch("X[A-Z]{2}", country) and project.project_config
                   and project.project_config.settings.gtap_version == "gtapData9"):
@@ -1630,6 +1653,7 @@ def _execute_step(
         log_lines = [
             f"# step={step_name} entry={entry_gms} gui={gui_path.name} wall={wall:.3f}s status=failed",
             *collected_logs,
+            *retry_lines,
             f"ERROR: {exc}",
         ]
         with suppress(OSError):
@@ -1663,6 +1687,7 @@ def _execute_step(
     log_lines = [
         f"# step={step_name} entry={entry_gms} gui={gui_path.name} wall={wall:.3f}s",
         *ctx.log,
+        *retry_lines,
     ]
     if step_err:
         log_lines.append(f"ERROR: {step_err}")
@@ -2035,7 +2060,7 @@ def _build_tilted_problem(
         new_eq = replace(
             orig_eq,
             nl_node=new_nl,
-            nl_eval=lambda xv, n=new_nl: n.eval_and_grad(xv),
+            nl_eval=new_nl.eval_and_grad,
             exact=None,
         )
     equations[obj_eq_idx] = new_eq
@@ -2115,6 +2140,8 @@ def _run_sensitivity_draw(
     k: int, *, seed: int, sens_root: Path, inputs: RunInputs, run_id: str, started: float,
     epsilon: float, obj_rel_tol: float, sector_symbols: Sequence[str], on_event: Any = None,
 ) -> tuple[dict[str, Any], dict[tuple[str, str], float]]:
+    from opengams.solvers.registry import solve_problem
+
     pert_seed = int(seed) + k * 997
     rng = random.Random(pert_seed)
     pert_dir = sens_root / f"pert_{k}"

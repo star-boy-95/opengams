@@ -15,7 +15,9 @@ from run import cases, corpus, reference_worker
 class ReferenceTests(unittest.TestCase):
     def test_default_and_explicit_pin(self):
         with patch.dict(os.environ, {}, clear=True):
-            self.assertEqual(selected(), Reference(ROOT, LEGACY, "0.6.3"))
+            # The package of this repository is newer than every pin.
+            with self.assertRaisesRegex(ValueError, LEGACY):
+                selected()
             os.environ["OPENGAMS_REFERENCE_ROOT"] = str(REFERENCE.root)
             self.assertEqual(selected(), REFERENCE)
             os.environ["OPENGAMS_REFERENCE_COMMIT"] = REFERENCE.commit
@@ -58,7 +60,9 @@ class ReferenceTests(unittest.TestCase):
 
 
 class CacheTests(unittest.TestCase):
-    old, new = (Reference(ROOT, pin, version) for pin, (version, _) in PINS.items())
+    old, *_, new = (
+        Reference(ROOT, pin, version) for pin, (version, _) in PINS.items()
+    )
 
     def test_pin_survives_reopen_and_mismatch(self):
         for first, other in [(self.old, self.new), (self.new, self.old)]:

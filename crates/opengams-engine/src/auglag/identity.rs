@@ -84,17 +84,24 @@ impl Argument {
         Some(proof::exactly_zero(&diff))
     }
 
-    /// Equal affine arguments must have the same first surviving
-    /// column. A syntactic first column would miss cancellations and
-    /// reordered sums, e.g. (x - x) + y and y.
-    fn first_column(&self) -> Option<Option<usize>> {
-        match self.ops.as_slice() {
-            [Step::Column(j)] => Some(Some(*j)),
-            _ if self.scalar => Some(None),
-            ops => Some(proof::slopes(ops)?.first().map(|&(j, _)| j)),
-        }
+    /// Equal affine arguments must have the same slopes and the same
+    /// constant, rounded from their exact values. The operations alone
+    /// would miss cancellations and reordered sums, e.g. (x - x) + y and y.
+    fn mark(&self) -> Option<Mark> {
+        let slopes = match self.ops.as_slice() {
+            [Step::Column(j)] => vec![(*j, 1f64.to_bits())],
+            _ if self.scalar => Vec::new(),
+            ops => {
+                let slopes = proof::slopes(ops)?.into_iter();
+                slopes.map(|(j, v)| (j, v.to_bits())).collect()
+            }
+        };
+        let constant = proof::constant(&self.ops).map(f64::to_bits);
+        Some((slopes, constant))
     }
 }
+
+type Mark = (Vec<(usize, u64)>, Option<u64>);
 
 struct Call {
     column: usize,
@@ -104,7 +111,7 @@ struct Call {
 
 struct Symbols {
     cols: usize,
-    calls: BTreeMap<Vec<Option<usize>>, Vec<Call>>,
+    calls: BTreeMap<Vec<Mark>, Vec<Call>>,
     next: usize,
     budget: usize,
     collect_products: bool,
@@ -116,7 +123,7 @@ impl Symbols {
             cols,
             calls: BTreeMap::new(),
             next: cols,
-            budget: 100_000,
+            budget: 400_000,
             collect_products,
         }
     }
@@ -153,12 +160,12 @@ impl Symbols {
     }
 
     fn call(&mut self, op: Step, args: Vec<Argument>) -> Option<Argument> {
-        // Avoid pairwise comparisons across independent summands in
-        // indexed sums. A matching key only selects candidates, never
-        // establishes equality.
+        // Avoid pairwise comparisons across the summands of an indexed
+        // sum, such as the squares of a regression. A matching key only
+        // selects candidates, never establishes equality.
         let mut key = args
             .iter()
-            .map(Argument::first_column)
+            .map(Argument::mark)
             .collect::<Option<Vec<_>>>()?;
         let commutative = self.collect_products && op == Step::Binary(Op::Mul);
         if commutative {
@@ -265,7 +272,7 @@ impl Symbols {
 }
 
 pub(super) fn retained(cols: usize, ops: &[Step]) -> Option<bool> {
-    if ops.len() > 8192 {
+    if ops.len() > 65_536 {
         return None;
     }
     let mut symbols = Symbols::new(cols, true);
@@ -297,6 +304,43 @@ pub(super) fn identical(cols: usize, original: &[Step], folded: &[Step]) -> bool
 mod tests {
     use super::*;
     use Step::*;
+
+    #[test]
+    fn many_squares_of_the_same_columns_are_told_apart() {
+        // sum(i, sqr(y(i) - (a*exp(-b*t(i)) + c)))
+        let square = |i: usize| {
+            let (t, y) = (0.05 * (i + 4) as f64, 8. / (i + 1) as f64);
+            let (mul, sub) = (Binary(Op::Mul), Binary(Op::Sub));
+            let mut ops = vec![Number(y), Column(0), Column(1), Neg, Number(t), mul];
+            ops.extend([Function("exp"), mul, Column(2), Binary(Op::Add), sub]);
+            ops.push(Function("sqr"));
+            ops
+        };
+        let mut sum = square(0);
+        for i in 1..1000 {
+            sum.extend(square(i));
+            sum.push(Binary(Op::Add));
+        }
+        assert_eq!(retained(3, &sum), Some(true));
+        // The same square twice, in another order: 1e17*q + q - 1e17*q
+        // keeps the coefficient 1, which collection rounds away.
+        let mut other = square(500);
+        other.pop();
+        other.extend([Column(2), Binary(Op::Add), Column(2), Binary(Op::Sub)]);
+        other.push(Function("sqr"));
+        let scale = |mut ops: Vec<Step>| {
+            ops.extend([Number(1e17), Binary(Op::Mul)]);
+            ops
+        };
+        for (term, op) in [
+            (scale(other.clone()), Op::Add),
+            (scale(square(500)), Op::Sub),
+        ] {
+            sum.extend(term);
+            sum.push(Binary(op));
+        }
+        assert_eq!(retained(3, &sum), Some(false));
+    }
 
     #[test]
     fn kink_arguments_must_agree_exactly() {

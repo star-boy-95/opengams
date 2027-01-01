@@ -8,17 +8,37 @@ use crate::generate::{Column, Problem, Row};
 use crate::results::Solution;
 use num_traits::{Signed, ToPrimitive, Zero};
 
+/// Doubts about a generated model that its rows do not show.
+#[derive(Clone, Default, Debug)]
+pub struct Open {
+    /// Rows that were left out without knowing if they hold.
+    pub undecided: Vec<String>,
+    /// One of them that is off as computed, and by how much.
+    pub missed: Option<(String, f64)>,
+    /// The first equation with a condition or value that nobody can trust.
+    pub doubtful: Option<String>,
+}
+
 #[derive(Clone, Default)]
 pub(crate) struct Decisions {
-    pub infeasible: bool,
-    /// A dropped row that could not be decided. It can only remove points.
-    uncertain: bool,
+    /// The first row that no point can satisfy, and by how much.
+    infeasible: Option<String>,
+    /// Rows that could not be decided. They can only remove points.
+    uncertain: Vec<String>,
+    /// One of them that is off as computed, and by how much. It has left
+    /// the model, so nothing at the solution can show that.
+    missed: Option<(String, f64)>,
+    /// The last row that does not hold, if an uncertain condition decided
+    /// whether it is there and what it says.
+    broken: Option<String>,
     /// A coefficient or constant is a convention such as INF - INF = 0.
     /// No statement about the model can then be proved.
     undefined: bool,
     /// The sign of a written condition is unknown, so rows or terms may
     /// be missing from the generated model or wrongly included in it.
     condition: bool,
+    /// The first equation that made one of these two true.
+    doubtful: Option<String>,
     free: Vec<(usize, &'static str)>,
 }
 
@@ -211,7 +231,7 @@ fn holds_as_written(sense: &str, ops: &[Step], cols: &[Column]) -> bool {
 }
 
 /// Only fixed columns are left in the collected row.
-fn constant(p: &Problem, row: &Row) -> bool {
+pub(crate) fn only_fixed(p: &Problem, row: &Row) -> bool {
     let fixed = |j: usize| p.cols[j].lo == p.cols[j].up;
     if let Some(a) = &row.affine {
         a.terms.keys().all(|&j| fixed(j))
@@ -235,7 +255,7 @@ pub(crate) fn without_constant_rows(p: &Problem) -> Option<Problem> {
     for (row, new) in p.rows.iter().zip(&mut rest.rows) {
         if row.sense == "e"
             && row.pair.is_none()
-            && constant(p, row)
+            && only_fixed(p, row)
             && matches!(
                 holds(row.sense, bounds(&row.expression, &p.cols)),
                 Verdict::Holds(_)
@@ -350,6 +370,13 @@ pub(crate) fn settles(ops: &[Step], op: Op, found: bool) -> bool {
         .is_some_and(agrees)
 }
 
+fn violated(name: &str, gap: f64) -> String {
+    format!(
+        "Equation {name} has only fixed variables or terms that cancel and is infeasible by {}",
+        gap_text(gap)
+    )
+}
+
 impl Decisions {
     pub(crate) fn uncertain_condition(&mut self) {
         self.condition = true;
@@ -359,6 +386,24 @@ impl Decisions {
         self.undefined = true;
     }
 
+    /// Call it after each equation.
+    pub fn name_doubt(&mut self, equation: &str) {
+        if self.doubtful.is_none() && (self.condition || self.undefined) {
+            self.doubtful = Some(equation.into());
+        }
+    }
+
+    /// The doubts about rows that have left the model.
+    pub fn open(&self) -> Open {
+        Open {
+            undecided: self.uncertain.clone(),
+            missed: self.missed.clone(),
+            doubtful: self.doubtful.clone(),
+        }
+    }
+
+    /// How far apart the sides of a row without variables are, if it holds
+    /// within the tolerance here.
     pub fn eliminated(
         &mut self,
         ops: &[Step],
@@ -366,43 +411,59 @@ impl Decisions {
         sense: &str,
         line: usize,
         name: &str,
-    ) -> Result<()> {
+    ) -> Result<f64> {
         match holds(sense, bounds(ops, cols)) {
-            Verdict::Holds(_) => (),
+            Verdict::Holds([lo, hi]) => {
+                return Ok(match sense {
+                    "l" => hi,
+                    "g" => -lo,
+                    _ => hi.max(-lo),
+                });
+            }
             _ if holds_as_written(sense, ops, cols) => (),
             // The row itself may be absent. The verdict is withheld later.
-            Verdict::Violated(_) if self.condition => (),
+            Verdict::Violated(_) if self.condition => self.broken = Some(name.into()),
             Verdict::Violated(gap) => {
-                return Err(Diagnostic::eval(
-                    line,
-                    format!(
-                        "Equation {name} has only fixed variables or terms that cancel and is infeasible by {}",
-                        gap_text(gap)
-                    ),
-                ));
+                return Err(Diagnostic::eval(line, violated(name, gap)));
             }
-            Verdict::Unknown => self.uncertain = true,
+            Verdict::Unknown => self.uncertain.push(name.into()),
         }
-        Ok(())
+        Ok(0.)
     }
 
-    pub fn check(&mut self, p: &Problem, objective: bool) {
+    /// The value of a row that `eliminated` could not decide.
+    pub fn computed(&mut self, sense: &str, value: f64, name: &str) {
+        let off = match sense {
+            "l" => value,
+            "g" => -value,
+            _ => value.abs(),
+        };
+        let broken = self.broken.as_ref();
+        let undecided = broken
+            .or(self.uncertain.last())
+            .is_some_and(|last| last == name);
+        if undecided && off > 1e-6 && self.missed.as_ref().is_none_or(|(_, other)| off > *other) {
+            self.missed = Some((name.into(), off));
+        }
+    }
+
+    pub fn check(&mut self, p: &Problem, objective: bool, name: impl Fn(&Row) -> String) {
         let fixed = std::cell::OnceCell::new();
         for (i, row) in p.rows.iter().enumerate() {
             if row.sense == "n" || row.pair.is_some() {
                 continue;
             }
-            if !constant(p, row) {
+            if !only_fixed(p, row) {
                 continue;
             }
             match holds(row.sense, bounds(&row.expression, &p.cols)) {
                 Verdict::Violated(_) | Verdict::Unknown
                     if holds_as_written(row.sense, &row.expression, &p.cols) => {}
-                Verdict::Violated(_) => {
-                    self.infeasible = true;
+                Verdict::Violated(gap) => {
+                    self.infeasible = Some(violated(&name(row), gap));
                     return;
                 }
-                Verdict::Unknown => self.uncertain = true,
+                Verdict::Unknown => self.uncertain.push(name(row)),
                 Verdict::Holds([lo, hi]) if lo == hi => {
                     let x = fixed.get_or_init(|| {
                         p.cols
@@ -428,18 +489,18 @@ impl Decisions {
     pub fn solve(
         &self,
         p: &mut Problem,
-        run: impl FnOnce(&Problem, bool) -> Result<Solution>,
+        run: impl FnOnce(&Problem, Option<&str>) -> Result<Solution>,
     ) -> Result<Solution> {
         for &(i, _) in &self.free {
             p.rows[i].sense = "n";
         }
-        let candidate = run(p, self.infeasible);
+        let candidate = run(p, self.infeasible.as_deref());
         for &(i, sense) in &self.free {
             p.rows[i].sense = sense;
         }
         let mut out = candidate?;
         let unknown = match out.model_status {
-            1 | 2 | 3 | 8 | 16 => self.uncertain || self.condition || self.undefined,
+            1 | 2 | 3 | 8 | 16 => !self.uncertain.is_empty() || self.condition || self.undefined,
             4 | 5 | 10 => self.condition || self.undefined,
             17..=19 => self.undefined,
             _ => false,
@@ -447,10 +508,33 @@ impl Decisions {
         if unknown {
             out.model_status = 7;
             out.solve_status = 4;
+            if !self.uncertain.is_empty() {
+                let rows = &self.uncertain[..self.uncertain.len().min(5)];
+                out.unconfirmed(&format!(
+                    "{} with only fixed variables or terms that cancel cannot be checked to 1e-6, \
+                     because terms are too large or cancel, or a function jumps: scale the model",
+                    rows.join(", ")
+                ));
+            }
             if self.condition {
+                out.unconfirmed(
+                    "terms cancel in a condition, so rounding may have left out a row or added \
+                     one: compare with a small tolerance instead of 0",
+                );
                 out.bound = None;
                 out.gap = None;
             }
+        }
+        if let Some((name, off)) = self.missed.as_ref().filter(|_| out.model_status == 7) {
+            out.model_status = 6;
+            if out.silent() {
+                out.message += out.ending();
+            }
+            out.message += "; ";
+            out.message += &format!(
+                "the point violates {name} by {}",
+                crate::listing::solve::scientific(*off, 3)
+            );
         }
         Ok(out)
     }

@@ -4,7 +4,7 @@
 use super::{
     Clock, Model, Problem, Row, TOL, maximum, prices::Prices, stationarity::all_slopes, sum,
 };
-use crate::generate::residual::ulp;
+use crate::generate::{Column, residual::ulp};
 use opengams_native::dense;
 
 pub(super) fn active(r: &Row, x: &[f64]) -> Option<bool> {
@@ -19,6 +19,13 @@ pub(super) fn active(r: &Row, x: &[f64]) -> Option<bool> {
             Some(residual.abs() <= TOL * scale)
         }
     }
+}
+
+/// The search can stop a rounding error beside a bound. A slope that
+/// pushes the column there still keeps it from moving either way.
+pub(super) fn pinned(v: &Column, x: f64, slope: f64) -> bool {
+    let at = |bound: f64| (x - bound).abs() <= (1e-9 * bound.abs()).max(1e-12);
+    slope > 1e-9 && at(v.lo) || slope < -1e-9 && at(v.up)
 }
 
 pub(super) fn dot(x: &[f64], y: &[f64]) -> f64 {
@@ -237,11 +244,15 @@ impl Model<'_> {
         }
         let gradient = self.objective(x)?.g;
         let mut free = vec![false; x.len()];
+        let mut sides = vec![0.; x.len()];
         for &j in &self.bounds.free {
             let v = &self.p.cols[j];
+            sides[j] = f64::from(x[j] == v.lo) - f64::from(x[j] == v.up);
             // A strict first-order cost for leaving an active bound
             // removes that coordinate from the critical directions.
-            free[j] = !(x[j] == v.lo && gradient[j] > 0. || x[j] == v.up && gradient[j] < 0.);
+            free[j] = !(x[j] == v.lo && gradient[j] > 0.
+                || x[j] == v.up && gradient[j] < 0.
+                || pinned(v, x[j], gradient[j]));
         }
         let mut graph = crate::nonlinear::compile(x.len(), [row], line).ok()?;
         let mut values = vec![0.; graph.hessian_pattern().len()];
@@ -263,7 +274,7 @@ impl Model<'_> {
             row,
             self.obj.coefficient,
             weight,
-            &free,
+            (&free, &sides),
             entries,
             || clock.expired(),
         ))

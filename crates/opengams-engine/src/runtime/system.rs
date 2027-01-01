@@ -9,6 +9,8 @@ pub(crate) struct System {
     start: std::time::Instant,
     #[cfg(feature = "native")]
     cpu: Option<f64>,
+    #[cfg(feature = "native")]
+    began: Cell<Option<f64>>,
     next: Cell<usize>,
     errors: Cell<i64>,
     pub(super) seed: i64,
@@ -22,6 +24,8 @@ impl Default for System {
             start: std::time::Instant::now(),
             #[cfg(feature = "native")]
             cpu: opengams_native::clock::cpu_seconds(),
+            #[cfg(feature = "native")]
+            began: Cell::new(None),
             next: Cell::new(0),
             errors: Cell::new(0),
             seed: 3141,
@@ -30,7 +34,29 @@ impl Default for System {
     }
 }
 
+#[derive(Debug, Default, serde::Serialize, serde::Deserialize)]
+pub(crate) struct SystemNote {
+    errors: i64,
+    /// The seed and the place in its stream.
+    random: Option<(i64, crate::random::Place)>,
+}
+
 impl System {
+    pub(crate) fn note(&self) -> SystemNote {
+        SystemNote {
+            errors: self.errors.get(),
+            random: Some((self.seed, self.random.borrow().place())),
+        }
+    }
+    pub(crate) fn resume(&mut self, note: &SystemNote) -> Result<()> {
+        self.errors.set(note.errors);
+        if let Some((seed, place)) = &note.random {
+            self.seed = *seed;
+            *self.random.get_mut() = crate::random::Generator::at(place)
+                .ok_or_else(|| Diagnostic::eval(0, "Invalid state of the random numbers"))?;
+        }
+        Ok(())
+    }
     pub(crate) fn elapsed(&self) -> f64 {
         #[cfg(not(target_family = "wasm"))]
         {
@@ -58,9 +84,19 @@ impl System {
                     .ok()?;
                 Some(
                     now.as_secs_f64() / 86400.
-                        + 25568.
+                        + crate::calendar::EPOCH
                         + clock::utc_offset(now.as_secs())? / 86400.,
                 )
+            }
+            // One number for the whole job.
+            #[cfg(feature = "native")]
+            "jstart" => {
+                if self.began.get().is_none() {
+                    let now = self.sample("jnow")?;
+                    self.began
+                        .set(Some(now - self.start.elapsed().as_secs_f64() / 86400.));
+                }
+                self.began.get()
             }
             _ => None,
         }

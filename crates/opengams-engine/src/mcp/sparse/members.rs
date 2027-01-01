@@ -11,13 +11,19 @@ pub(super) struct Members {
     slots: Vec<usize>,
     used: usize,
     occupied: usize,
+    /// No row is in a slot before this one. Without it, a search in a large
+    /// table would pass all rows that were removed from its front.
+    first: usize,
 }
 impl Members {
     pub fn len(&self) -> usize {
         self.used
     }
     pub fn iter(&self) -> impl Iterator<Item = usize> + '_ {
-        self.slots.iter().copied().filter(|&v| v < DELETED)
+        self.slots[self.first..]
+            .iter()
+            .copied()
+            .filter(|&v| v < DELETED)
     }
     fn position(&self, row: usize) -> usize {
         // Small nonnegative integers hash to themselves. Search ten
@@ -51,11 +57,13 @@ impl Members {
             return false;
         }
         self.slots[i] = row;
+        self.first = self.first.min(i);
         self.used += 1;
         if empty {
             self.occupied += 1;
             if self.occupied * 5 >= (self.slots.len() - 1) * 3 {
-                // All built-in Newton models are capped at 2,000 rows.
+                // As in the reference below 50,000 members. Larger tables
+                // have no counterpart there.
                 let cap = (self.used * 4 + 1).next_power_of_two();
                 let old = std::mem::replace(&mut self.slots, vec![FREE; cap]);
                 for key in old.into_iter().filter(|&k| k < DELETED) {
@@ -63,6 +71,11 @@ impl Members {
                     self.slots[at] = key;
                 }
                 self.occupied = self.used;
+                self.first = self
+                    .slots
+                    .iter()
+                    .position(|&k| k < DELETED)
+                    .unwrap_or_default();
             }
         }
         true
@@ -75,6 +88,9 @@ impl Members {
         if self.slots[i] == row {
             self.slots[i] = DELETED;
             self.used -= 1;
+            while self.used > 0 && self.slots[self.first] >= DELETED {
+                self.first += 1;
+            }
         }
     }
 }

@@ -2,6 +2,8 @@
 //! converges. Search once more with every large column counted by its
 //! size. A point found that way is only a candidate: it is accepted in
 //! the original units, by the same checks as a point found there.
+use super::between::Between;
+use super::newton::NEAR;
 use super::{Candidate, Problem, Result, Solve, System, square, undefined_free_row};
 use crate::auglag::{Sizes, change_units, large_units};
 
@@ -62,6 +64,38 @@ impl Rescaled {
     }
 }
 
+/// Levels from which on the units can stop IPOPT.
+const LARGE: f64 = 1e6;
+/// Steps for a search in other units before the usual one.
+const STEPS: i32 = 200;
+
+/// The solution that IPOPT finds for the equations of a model with large
+/// levels if every large column is counted by the size of its start.
+pub(super) fn root(p: &Problem, s: &Solve, seconds: f64) -> Option<(Between, i32)> {
+    let start = p.cols.iter().map(|v| v.initial.max(v.lo).min(v.up));
+    let start: Vec<_> = start.collect();
+    if !start.iter().any(|x| x.abs() >= LARGE) {
+        return None;
+    }
+    let sizes = large_units(p, &start, 0);
+    let mut scaled = p.clone();
+    change_units(&mut scaled, &start, &sizes)?;
+    let mut system = System::new(&scaled, s).ok()?;
+    system.problem.objective = None;
+    system.limit.seconds = seconds;
+    system.limit.iterations = system.limit.iterations.min(STEPS);
+    let start: Vec<_> = scaled.cols.iter().map(|v| v.initial).collect();
+    let mut found = system.candidate(&scaled, &start, false).ok()?.primal;
+    for (&j, &size) in &sizes {
+        *found.get_mut(j)? *= size;
+    }
+    for (x, v) in found.iter_mut().zip(&p.cols) {
+        *x = x.max(v.lo).min(v.up);
+    }
+    let at = square::settled(p, &found, s.line, NEAR)?;
+    Some((at, system.iterations))
+}
+
 /// A limit that ends the second search also ends the first one.
 fn interrupted(status: i32) -> bool {
     matches!(status, -1 | 5 | -4 | -5)
@@ -85,7 +119,7 @@ impl System {
             c.status = found.status;
         } else if matches!(found.status, 0 | 1 | 6) && solved(&other.p, &found) {
             let found = other.restore(p, found);
-            if solved(p, &found) {
+            if square::settled(p, &found.primal, s.line, NEAR).is_some() {
                 return Ok(found);
             }
         }
@@ -212,5 +246,40 @@ mod tests {
             return;
         };
         assert_ne!(out["model_status"], 16, "{out}");
+    }
+
+    #[test]
+    fn a_start_far_off_in_large_units_still_leads_to_the_solution() {
+        if !opengams_native::nonlinear::available() || !opengams_native::precise::available() {
+            return;
+        }
+        // Newton's method fails from here in any unit, and IPOPT in large ones.
+        let mut levels = Vec::new();
+        for unit in ["1", "1e6", "1e9"] {
+            let source = format!(
+                "set s /1*6/; alias(s,r); parameters a(s,r),k(s); option seed=597;
+                 a(s,r)=round(uniform(0,0.3)/card(s),3); k(s)={unit}*uniformint(20,90);
+                 variables x(s),p(s),y; x.l(s)=k(s); p.l(s)=1; p.lo(s)=1e-3; y.l=10*{unit};
+                 equations q(s),m(s),i; q(s).. x(s) =e= k(s)*p(s)**0.5;
+                 m(s).. x(s) =e= sum(r,a(s,r)*x(r))+y/(card(s)*p(s));
+                 i.. y =e= 0.5*sum(s,p(s)*x(s))+10*{unit}; model c /all/; c.reslim=20;
+                 solve c using cns;"
+            );
+            let out = run(&Job {
+                source,
+                ..Default::default()
+            });
+            let s = &out["solves"][0];
+            assert_eq!(s["model_status"], 16, "{out}");
+            let prices = s["columns"].as_array().unwrap().iter();
+            let prices = prices.zip(s["primal"].as_array().unwrap());
+            let prices = prices.filter(|(c, _)| c[0] == "p");
+            levels.push(prices.map(|(_, v)| v.as_f64().unwrap()).collect::<Vec<_>>());
+        }
+        for other in &levels[1..] {
+            for (a, b) in levels[0].iter().zip(other) {
+                assert!((a / b - 1.).abs() < 1e-8, "{levels:?}");
+            }
+        }
     }
 }

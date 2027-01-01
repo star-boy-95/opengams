@@ -12,6 +12,7 @@ import atexit
 import contextlib
 import errno
 import html
+import importlib.util
 import io
 import json
 import os
@@ -27,6 +28,7 @@ from pathlib import Path
 from typing import Any, Iterator
 from unittest import mock
 
+from opengams import _backend
 from opengams._version import __version__
 from opengams.cli import main
 from opengams.errors import EvaluationError, OpenGAMSError, SourceOrigin
@@ -64,6 +66,8 @@ from opengams.manage.web import ManageWebApp
 from opengams.manage.workers import FOLDER, Workers, _is_free, _programs, _remove, copy_scratch, hold_run
 from opengams.solvers.ipopt import IPOPTSolver
 from opengams.solvers.registry import solve_problem
+
+RUST = _backend.select()[1] is not None  # the engine of run_gams and GAMSRuntime here
 
 
 # ---------------------------------------------------------------------------
@@ -515,8 +519,6 @@ class TestPreflightAndSafety(unittest.TestCase):
         self.assertFalse((self.proj / TRUST_FILENAME).exists())
 
     def test_one_notice_for_each_program_that_changes_to_python(self) -> None:
-        from opengams import _backend
-
         gap = {"unsupported": {"kind": "Unsupported", "message": "a gap", "line": 1}, "restart": True}
         with (
             mock.patch.dict(os.environ, OPENGAMS_BACKEND="auto"),
@@ -531,6 +533,28 @@ class TestPreflightAndSafety(unittest.TestCase):
         self.assertEqual(len(notices), invoke.call_count)
         self.assertEqual(invoke.call_count, len(result.steps))
         self.assertTrue(all(line.endswith("(a gap)") for line in notices), notices)
+
+    @unittest.skipUnless(_backend.installed(), "needs the engine of opengams-fast")
+    def test_rust_runs_every_step_and_check_without_the_python_engine(self) -> None:
+        from opengams.lang.session import Runtime
+
+        def run():
+            shutil.rmtree(self.proj / "runs", ignore_errors=True)
+            result = run_project(self.proj, country="SYN", to_year=2016, scenarios=("none",), trust_model=True,
+                                 skip_preflight=True, sam_sensitivity=True, sensitivity_perturbations=1)
+            self.assertEqual(result.status, "completed")
+            return result, [(name, [(s["model_name"], s["model_status"]) for s in step.solves])
+                            for name, step in result.steps.items()] + [result.sam_sensitivity.perturbations[0]["solved"]]
+
+        expected = run()[1]
+        stop = AssertionError("the Python engine")
+        with (
+            mock.patch.dict(os.environ, OPENGAMS_BACKEND="rust"),
+            mock.patch.object(Runtime, "in_python", side_effect=stop),
+            mock.patch("opengams.solvers.registry.SolverRegistry.solve", side_effect=stop),
+        ):
+            result, found = run()
+        self.assertEqual(found, expected)
 
     def test_unsafe_country_or_scenario_rejected_before_creating_run_dir(self) -> None:
         for bad_country in ("../evil", "GHA\n$call rm", "GHA;bad", ".hidden"):
@@ -998,7 +1022,7 @@ $if not exist "._draft.inc" $abort the model did not see a file of the user
 
     @unittest.skipIf(os.name == "nt", "creating links needs special rights on Windows")
     def test_scenarios_work_on_copies_of_the_scratch_folder(self) -> None:
-        from opengams.lang.preprocessor import use_scratch_dir
+        from opengams.lang.external import use_scratch_dir
 
         outside = self.project / "outside.txt"
         outside.write_text("9\n")
@@ -2015,7 +2039,7 @@ $endif
         self.assertEqual(run_project(self.project, resume_dir=run_dir, **self.options).scenario_gdxs, {})
 
     def test_sensitivity_leaves_the_same_files_with_and_without_jobs(self) -> None:
-        from opengams.lang.preprocessor import use_scratch_dir
+        from opengams.lang.external import use_scratch_dir
 
         self._append_run_code("""
 $iftheni %task%==Baseline
@@ -2322,13 +2346,13 @@ class TestProvenance(unittest.TestCase):
 
     def test_record_without_pending_summary(self) -> None:
         from opengams.manage import runner
-        from opengams.lang.runtime import GAMSRuntime
+        from opengams.lang.session import Runtime
 
         def without_hook(**kwargs):
             kwargs.pop("solve_callback")
-            return GAMSRuntime(**kwargs)
+            return Runtime(**kwargs)
 
-        with mock.patch.object(runner, "GAMSRuntime", without_hook):
+        with mock.patch.object(runner, "Runtime", without_hook):
             result = run_project(self.proj, country="SYN", to_year=2015, scenarios=(),
                                  trust_model=True, skip_preflight=True)
         record, = result.steps["baseline"].solves
@@ -2370,6 +2394,32 @@ class TestProvenance(unittest.TestCase):
         self.assertIn(f"[baseline] probe (2015) {record['ipopt_retry']}", log)
         self.assertIn(record["ipopt_retry"], (run.run_dir / "summary.md").read_text(encoding="utf-8"))
 
+    @unittest.skipUnless(IPOPTSolver().is_available(), "needs IPOPT")
+    def test_annual_retry_in_the_records(self) -> None:
+        """Both engines. No point meets the first two solves of the model, so the second gets another attempt."""
+        extra = """
+            Parameter level /-1/; Variables amount(all_t), dummy; Equations target, obj;
+            target.. sqr(amount('2015')) =e= level;
+            obj.. dummy =e= 0;
+            Model probe /target, obj/;
+            amount.l('2015') = 1; probe.iterlim = 200;
+            solve probe using dnlp maximizing dummy;
+            solve probe using dnlp maximizing dummy;
+            level = 4; amount.l('2015') = 1;
+            solve probe using dnlp maximizing dummy;
+        """
+        with mock.patch(__name__ + ".SYNTHETIC_RUN_GMS", SYNTHETIC_RUN_GMS + extra):
+            project = _build_synthetic_project(self.root / "records")
+        run = run_project(project, country="SYN", to_year=2015, scenarios=(), trust_model=True, skip_preflight=True)
+        first, second, third = load_provenance(run.run_dir)["steps"]["baseline"]["solves"][-3:]
+        self.assertEqual([r["is_optimal"] for r in (first, second, third)], [False, False, True])
+        self.assertNotIn("ipopt_retry", first)
+        self.assertNotIn("ipopt_retry", third)
+        self.assertRegex(second["ipopt_retry"], r"^Additional IPOPT attempt used \d+ iterations \([A-Z_]+\)\.$")
+        self.assertIn(f"[baseline] probe (2015) {second['ipopt_retry']}",
+                      (run.run_dir / "logs/baseline.log").read_text(encoding="utf-8").splitlines())
+        self.assertIn(second["ipopt_retry"], (run.run_dir / "summary.md").read_text(encoding="utf-8"))
+
     def test_one_fresh_summary_per_solve(self) -> None:
         from opengams.manage import provenance
 
@@ -2408,7 +2458,17 @@ class TestProvenance(unittest.TestCase):
                                  trust_model=True, skip_preflight=True)
         records = result.steps["baseline"].solves
         self.assertEqual([s["objective_value"] for s in records[-5:]], [1, 4, 5, 7, 8])
-        self.assertEqual(len(checked), sum(len(step.solves) for step in result.steps.values()))
+        if not RUST:  # it reports its own residuals
+            self.assertEqual(len(checked), sum(len(step.solves) for step in result.steps.values()))
+
+    @unittest.skipUnless(importlib.util.find_spec("xlrd") and importlib.util.find_spec("openpyxl"), "needs Excel readers")
+    def test_xls_sam_keeps_its_name_and_bytes(self):
+        sam = Path(__file__).with_name("fixtures") / "trade1900.xls"
+        result = run_project(self.proj, country="SYN", to_year=2017, scenarios=(), sam_path=sam,
+                             trust_model=True, skip_preflight=True)
+        work = result.run_dir / "workspace"
+        self.assertEqual((work / "inputs" / sam.name).read_bytes(), sam.read_bytes())
+        self.assertIn("$setglobal samFile inputs/trade1900.xls", (work / "fromGuiToRun.gms").read_text(encoding="utf-8"))
 
     def test_provenance_json_completeness_including_custom_sam_hash(self) -> None:
         custom_sam = self.root / "custom_syn_sam.gdx"
@@ -2594,6 +2654,15 @@ class TestStoppedRun(unittest.TestCase):
             with self.subTest(collect=collect):
                 message, _ = self.failure(self.project(source + collect))
                 self.assertTrue(message.endswith("SAM from the model data.\nAt least one solve of this model failed."), message)
+
+    def test_limits_of_a_program(self) -> None:
+        for option, text in (("resLim", "time limit"), ("iterlim", "iteration limit")):
+            data = (f"Variables x, cost; Equation obj; obj.. cost =e= exp(x) - 2*x; Model hpd /obj/; hpd.{option} = 0; "
+                    "Solve hpd using nlp minimizing cost; abort$(hpd.modelstat > 2) 'Check';")
+            with self.subTest(option):
+                message, _ = self.failure(self.project(data))
+                self.assertIn(f"The solver stopped at the {text}.", message)
+                self.assertIn(f"raise {option}", message)
 
     def test_limit_options(self) -> None:
         for status, text, option in ((SolveStatus.RESOURCE_INTERRUPT, "time limit", "resLim"),

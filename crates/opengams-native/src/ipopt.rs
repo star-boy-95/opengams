@@ -6,7 +6,8 @@ mod threads;
 use self::api::{Api, Ptr, api};
 pub(crate) use self::threads::Session;
 use crate::Result;
-use crate::nonlinear::{Candidate, Evaluate, Options, Problem};
+use crate::nonlinear::{AT_ROUNDING, Candidate, Evaluate, Options, Problem, Setting};
+use std::ffi::CString;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::Mutex;
 use std::time::Instant;
@@ -23,7 +24,7 @@ pub(super) fn lapack() -> Result<Option<(&'static crate::dense::Lapack, Session)
 }
 
 fn session(api: &'static Api) -> Result<Session> {
-    let busy = BUSY.lock().map_err(|_| "IPOPT session unavailable")?;
+    let busy = crate::turn::wait(|| BUSY.lock()).map_err(|_| "IPOPT session unavailable")?;
     Ok(Session::new(&api.runtimes, busy))
 }
 pub(super) fn ready() -> Result<()> {
@@ -44,9 +45,85 @@ struct Context<'a> {
     scratch: Vec<f64>,
     started: Instant,
     seconds: f64,
+    tol: f64,
     iterations: i32,
     regularization: f64,
+    restoration: Option<Restoration>,
     failed: bool,
+    rounding: Option<Rounding>,
+}
+
+/// What rounding does to the rows at the last point with derivatives.
+#[derive(Default)]
+struct Rounding {
+    /// Points of the last values and of the last derivatives.
+    at: [Vec<f64>; 2],
+    values: Vec<f64>,
+    /// For every row the sum of its slopes times its levels.
+    sizes: Vec<f64>,
+    /// Iterations in a row that ended there.
+    count: u8,
+    reached: bool,
+}
+
+impl Rounding {
+    /// Units of the last digit that the terms of a row may add up to.
+    const DIGITS: f64 = 16.;
+
+    fn slopes(&mut self, p: &Problem, x: &[f64], jacobian: &[f64]) {
+        self.sizes.clear();
+        self.sizes.resize(p.row_lower.len(), 0.);
+        for (&[i, j], v) in p.jacobian.iter().zip(jacobian) {
+            self.sizes[i as usize] += (v * x[j as usize]).abs();
+        }
+        self.at[1].clear();
+        self.at[1].extend(x);
+    }
+
+    /// Whether some row misses the tolerance, and all by no more than the
+    /// rounding of their levels.
+    fn holds(&self, p: &Problem, violation: f64, tol: f64) -> bool {
+        let miss = |size: f64| Self::DIGITS * f64::EPSILON * size;
+        let most = self.sizes.iter().fold(0f64, |a, &v| a.max(v));
+        let limits = p.row_lower.iter().zip(&p.row_upper);
+        let mut each = self.values.iter().zip(limits).zip(&self.sizes);
+        violation > tol
+            && violation <= miss(most)
+            && !self.values.is_empty()
+            && self.at[0] == self.at[1]
+            && each.all(|((v, (lo, up)), size)| (lo - v).max(v - up) <= tol.max(miss(*size)))
+    }
+}
+
+/// IPOPT can spend the rest of the solve restoring the same infeasible
+/// point. Compare with the start of the interval so small steps accumulate.
+#[derive(Default)]
+struct Restoration {
+    iteration: i32,
+    since: f64,
+    primal: f64,
+    dual: f64,
+}
+
+impl Restoration {
+    fn stalled(&mut self, mode: i32, k: i32, seconds: f64, primal: f64, dual: f64) -> bool {
+        // Only consecutive restoration steps, well away from feasibility.
+        if mode != 1 || !primal.is_finite() || primal < 1e-5 || !dual.is_finite() {
+            *self = Self::default();
+            return false;
+        }
+        if (primal - self.primal).abs() > 1e-8 * self.primal
+            || (dual - self.dual).abs() > 1e-5 * self.dual.abs()
+        {
+            *self = Self {
+                iteration: k,
+                since: seconds,
+                primal,
+                dual,
+            };
+        }
+        seconds - self.since >= 8. && k - self.iteration >= 1000
+    }
 }
 
 // SAFETY invariant shared by the following callbacks: after creation the
@@ -75,7 +152,7 @@ enum Request {
     Gradient,
     Rows,
     Jacobian,
-    Hessian(*const f64),
+    Hessian(*const f64, f64),
 }
 impl Context<'_> {
     unsafe fn values(&mut self, n: i32, x: *const f64, out: *mut f64, request: Request) -> bool {
@@ -87,25 +164,44 @@ impl Context<'_> {
         let x = unsafe { std::slice::from_raw_parts(x, n as usize) };
         let (len, ok) = match request {
             Request::Cost => {
-                self.scratch[0] = p.objective.map_or(0., |(j, sign)| sign * x[j]);
+                self.scratch[0] = match p.objective {
+                    Some((j, sign)) => sign * x[j],
+                    None => match self.eval.cost(x) {
+                        Some(value) => value,
+                        None => return false,
+                    },
+                };
                 (1, true)
             }
             Request::Gradient => {
                 self.scratch[..x.len()].fill(0.);
                 if let Some((j, sign)) = p.objective {
                     self.scratch[j] = sign;
+                } else if !self.eval.gradient(x, &mut self.scratch[..x.len()]) {
+                    return false;
                 }
                 (x.len(), true)
             }
             Request::Rows => {
                 let len = p.row_lower.len();
-                (len, self.eval.constraints(x, &mut self.scratch[..len]))
+                let ok = self.eval.constraints(x, &mut self.scratch[..len]);
+                if let Some(r) = &mut self.rounding {
+                    r.values.clear();
+                    r.values.extend(&self.scratch[..len]);
+                    r.at[0].clear();
+                    r.at[0].extend(x);
+                }
+                (len, ok)
             }
             Request::Jacobian => {
                 let len = p.jacobian.len();
-                (len, self.eval.jacobian(x, &mut self.scratch[..len]))
+                let ok = self.eval.jacobian(x, &mut self.scratch[..len]);
+                if let Some(r) = &mut self.rounding {
+                    r.slopes(p, x, &self.scratch[..len]);
+                }
+                (len, ok)
             }
-            Request::Hessian(lambda) => {
+            Request::Hessian(lambda, factor) => {
                 let lambda = if p.row_lower.is_empty() {
                     &[]
                 } else if lambda.is_null() {
@@ -115,7 +211,11 @@ impl Context<'_> {
                     unsafe { std::slice::from_raw_parts(lambda, p.row_lower.len()) }
                 };
                 let len = p.hessian.len();
-                (len, self.eval.hessian(x, lambda, &mut self.scratch[..len]))
+                (
+                    len,
+                    self.eval
+                        .lagrangian(x, factor, lambda, &mut self.scratch[..len]),
+                )
             }
         };
         if !ok || len == 0 {
@@ -203,7 +303,7 @@ unsafe extern "C" fn hessian(
     n: i32,
     x: *mut f64,
     _: bool,
-    _: f64,
+    factor: f64,
     m: i32,
     lambda: *mut f64,
     _: bool,
@@ -226,18 +326,18 @@ unsafe extern "C" fn hessian(
             if v.is_null() {
                 pattern(&p.hessian, row, col)
             } else {
-                c.values(n, x, v, Request::Hessian(lambda))
+                c.values(n, x, v, Request::Hessian(lambda, factor))
             }
         })
     }
 }
 unsafe extern "C" fn progress(
-    _: i32,
+    mode: i32,
     k: i32,
     _: f64,
-    _: f64,
-    _: f64,
-    _: f64,
+    primal: f64,
+    dual: f64,
+    barrier: f64,
     _: f64,
     reg: f64,
     _: f64,
@@ -250,13 +350,29 @@ unsafe extern "C" fn progress(
         callback(data, |c| {
             c.iterations = k;
             c.regularization = reg;
-            c.started.elapsed().as_secs_f64() < c.seconds
+            // All that is left to do is out of reach for these levels.
+            let settled = mode == 0 && dual <= c.tol && barrier <= 10. * c.tol;
+            let tol = c.tol;
+            if let Some(r) = &mut c.rounding {
+                let here = settled && r.holds(c.problem, primal, tol);
+                r.count = if here { r.count + 1 } else { 0 };
+                r.reached = r.count == 2;
+                if r.reached {
+                    return false;
+                }
+            }
+            let elapsed = c.started.elapsed().as_secs_f64();
+            elapsed < c.seconds
+                && !c
+                    .restoration
+                    .as_mut()
+                    .is_some_and(|r| r.stalled(mode, k, elapsed, primal, dual))
         })
     }
 }
 
 impl Instance {
-    fn configure(&self, o: Options) -> Result<()> {
+    fn configure(&self, o: Options, settings: &[(CString, Setting)]) -> Result<()> {
         let push = if o.near_bound { f64::EPSILON } else { 1e-6 };
         let Self(a, h) = *self;
         // SAFETY: the instance is live and every option string is a static
@@ -282,6 +398,27 @@ impl Instance {
                 && (a.integer)(h, c"max_iter".as_ptr(), o.iterations)
                 && (a.intermediate)(h, progress)
         };
+        // A later value replaces an earlier one.
+        let ok = ok
+            && settings.iter().all(|(name, value)| {
+                // SAFETY: as above. IPOPT copies the name and the text.
+                unsafe {
+                    match value {
+                        // A retry without room at the bounds keeps to them.
+                        Setting::Number(_) | Setting::Integer(_)
+                            if name.as_c_str() == c"bound_relax_factor" && o.bound_relax == 0. =>
+                        {
+                            true
+                        }
+                        Setting::Integer(v) if name.as_c_str() == c"max_iter" => {
+                            (a.integer)(h, name.as_ptr(), o.iterations.min(*v))
+                        }
+                        Setting::Text(v) => (a.string)(h, name.as_ptr(), v.as_ptr()),
+                        Setting::Integer(v) => (a.integer)(h, name.as_ptr(), *v),
+                        Setting::Number(v) => (a.number)(h, name.as_ptr(), *v),
+                    }
+                }
+            });
         if ok {
             Ok(())
         } else {
@@ -304,6 +441,16 @@ struct Constant<'a> {
     rows: usize,
 }
 impl Evaluate for Constant<'_> {
+    fn cost(&mut self, x: &[f64]) -> Option<f64> {
+        self.eval.cost(x)
+    }
+    fn gradient(&mut self, x: &[f64], out: &mut [f64]) -> bool {
+        self.eval.gradient(x, out)
+    }
+    fn lagrangian(&mut self, x: &[f64], factor: f64, _: &[f64], values: &mut [f64]) -> bool {
+        self.eval
+            .lagrangian(x, factor, &vec![0.; self.rows], values)
+    }
     fn constraints(&mut self, _: &[f64], _: &mut [f64]) -> bool {
         true
     }
@@ -338,6 +485,7 @@ fn without_rows(
             upper: p.upper.clone(),
             objective: p.objective,
             hessian: p.hessian.clone(),
+            settings: p.settings.clone(),
             ..Problem::default()
         };
         run(&free, x, &mut Constant { eval, rows }, options)?
@@ -356,18 +504,8 @@ fn without_rows(
     Ok(out)
 }
 
-pub(super) fn run(
-    p: &Problem,
-    x: &[f64],
-    eval: &mut dyn Evaluate,
-    options: Options,
-) -> Result<Candidate> {
-    if p.jacobian.is_empty() && !p.row_lower.is_empty() {
-        return without_rows(p, x, eval, options);
-    }
-    let api = api()?;
-    let _session = session(api)?;
-    let n = x.len();
+fn create(api: &'static Api, p: &Problem) -> Result<Instance> {
+    let n = p.lower.len();
     let m = p.row_lower.len();
     // SAFETY: Problem::validate checks each array length, integer conversion,
     // row/column index and Hessian orientation. The bounds are inputs only.
@@ -392,8 +530,39 @@ pub(super) fn run(
     if handle.is_null() {
         return Err("cannot create IPOPT instance");
     }
-    let instance = Instance(api, handle);
-    instance.configure(options)?;
+    Ok(Instance(api, handle))
+}
+
+/// IPOPT itself knows the names, types and values of its options.
+pub(super) fn accepts(setting: (CString, Setting)) -> Result<bool> {
+    let api = api()?;
+    let _session = session(api)?;
+    let p = Problem {
+        lower: vec![0.],
+        upper: vec![1.],
+        settings: vec![setting],
+        ..Problem::default()
+    };
+    let instance = create(api, &p)?;
+    instance.configure(Options::default(), &[])?;
+    Ok(instance.configure(Options::default(), &p.settings).is_ok())
+}
+
+pub(super) fn run(
+    p: &Problem,
+    x: &[f64],
+    eval: &mut dyn Evaluate,
+    options: Options,
+) -> Result<Candidate> {
+    if p.jacobian.is_empty() && !p.row_lower.is_empty() {
+        return without_rows(p, x, eval, options);
+    }
+    let api = api()?;
+    let _session = session(api)?;
+    let n = x.len();
+    let m = p.row_lower.len();
+    let instance = create(api, p)?;
+    instance.configure(options, &p.settings)?;
     let mut primal = x.to_vec();
     let mut values = vec![0.; m.max(1)];
     let mut objective = 0.;
@@ -406,15 +575,18 @@ pub(super) fn run(
         scratch: vec![0.; n.max(m).max(p.jacobian.len()).max(p.hessian.len())],
         started: Instant::now(),
         seconds: options.seconds,
+        tol: options.tol,
+        restoration: options.stop_stalled_restoration.then(Restoration::default),
         iterations: 0,
         regularization: 0.,
         failed: false,
+        rounding: options.hand_over.then(Rounding::default),
     };
     // SAFETY: each output buffer and the unique callback context remain
     // valid for this entire synchronous call. The handle is freed on return.
     let status = unsafe {
         (api.solve)(
-            handle,
+            instance.1,
             primal.as_mut_ptr(),
             values.as_mut_ptr(),
             &mut objective,
@@ -428,8 +600,9 @@ pub(super) fn run(
         return Err("IPOPT callback failed");
     }
     multipliers.truncate(m);
+    let reached = ctx.rounding.is_some_and(|r| r.reached);
     Ok(Candidate {
-        status,
+        status: if reached { AT_ROUNDING } else { status },
         primal,
         multipliers,
         lower_dual,
@@ -437,4 +610,32 @@ pub(super) fn run(
         iterations: ctx.iterations,
         regularization: ctx.regularization,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::Restoration;
+
+    #[test]
+    fn a_stalled_repair_needs_both_time_and_iterations() {
+        let mut r = Restoration::default();
+        assert!(!r.stalled(1, 75, 0.1, 0.002898, 47527.));
+        assert!(!r.stalled(1, 975, 9., 0.002898, 47527.));
+        assert!(r.stalled(1, 1075, 10., 0.002898 - 1e-15, 47526.95));
+        assert!(!r.stalled(0, 1076, 11., 0.002898, 47527.));
+        assert!(!r.stalled(1, 1077, 12., 0.002898, 47527.));
+        assert!(!r.stalled(1, 5077, 13., 0.002898, 47527.));
+    }
+
+    #[test]
+    fn progress_in_either_residual_keeps_the_repair_alive() {
+        let mut r = Restoration::default();
+        for i in 0..20 {
+            let primal = 1. - 2e-9 * f64::from(i);
+            assert!(!r.stalled(1, 1000 * i, f64::from(i), primal, 1.));
+        }
+        assert!(!r.stalled(1, 30_000, 30., 1. - 4e-8, 0.5));
+        assert!(!r.stalled(1, 40_000, 40., 1e-8, 0.5));
+        assert!(!r.stalled(1, 50_000, 50., 1e-8, 0.5));
+    }
 }

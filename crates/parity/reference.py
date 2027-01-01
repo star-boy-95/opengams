@@ -104,6 +104,8 @@ def observe(job, *, trusted=False):
     if options.get("allow_exec") and not trusted:
         raise ValueError("External execution requires a separate trusted host")
     listing = options.pop("listing", False)
+    if listing:
+        from opengams.reporting.listing import generate_listing
     options["forced_solver"] = options.pop("solver", None)
     if options.get("param_overrides"):
         options["param_overrides"] = {
@@ -118,12 +120,12 @@ def observe(job, *, trusted=False):
     try:
         rt.run_source(job["source"])
         if listing:
-            from opengams.reporting.listing import generate_listing
-
             rendered = generate_listing(rt.ctx)
     except OpenGAMSError as e:
         if listing:
-            rendered = f"**** {e}\n"
+            # As `opengams run`, with what was finished before the error.
+            before = rt.ctx.solves or rt.ctx.displays
+            rendered = f"{generate_listing(rt.ctx) if before else ''}**** {e}\n"
         error = {
             "kind": type(e).__name__,
             "line": getattr(e, "line", 0),

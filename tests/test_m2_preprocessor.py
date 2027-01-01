@@ -19,13 +19,15 @@ import unittest
 from pathlib import Path
 from unittest import mock
 
-from opengams import run_gams
+from opengams import _backend, run_gams
 from opengams.cli import main as cli_main
 from opengams.errors import EvaluationError, LexError, OpenGAMSError, ParseError
 from opengams.lang.parser import parse_gams
 from opengams.lang.preprocessor import preprocess_gams
 from opengams.lang.runtime import GAMSRuntime
 from opengams.studio.server import handle_export_request, handle_run_request
+
+RUST = _backend.select()[1] is not None  # the engine of run_gams here
 
 posix = unittest.skipIf(os.name == "nt", "POSIX shell commands")
 
@@ -571,15 +573,27 @@ class MultiAndDotLTests(TreeCase):
         self.assertEqual(ctx.params["p"].values, {("c", "c"): 3})
         self.assertEqual(ctx.vars["x"].level, {("c",): 7})
 
-    def test_multir_singleton_domain_is_refused(self):
+    def test_multir_singleton_domain(self):
+        """UG_DollarControlOptions, $onMultiR: "also the dependent symbol gets reduced ... also with $clear and $load"."""
         head = "Set i /a,b/; Singleton Set s(i) /b/; "
         mode = "\n$offStrictSingleton\n$onMultiR\n"
         replace = "Singleton Set s(i) /a,b/; "
+        if RUST:  # the Python engine refuses the data statements and keeps the records after $clear
+            for change in (replace, "Set k(s<) /a/;", "$clear s"):
+                with self.subTest(change=change):
+                    ctx = run_gams(head + "Parameter p(s) /b 9/; Variable x(s) /b.l 9/; Set j(s) /b/;" + mode + change
+                                   + "\nSingleton Set s(i) /b/;")
+                    self.assertEqual((ctx.params["p"].values, ctx.vars["x"].level, ctx.sets["j"].elements), ({}, {}, []))
+            return
         for decl, value in (("Parameter p(s) /b 9/;", "p(s)"), ("Variable x(s) /b.l 9/;", "x.l(s)")):
             with self.subTest(decl=decl), self.assertRaisesRegex(OpenGAMSError, "removes elements of set 's'"):
                 run_gams(head + decl + mode + replace + f"Singleton Set s(i) /b/; Scalar r; r=sum(s,{value});")
         with self.assertRaisesRegex(OpenGAMSError, "the domain of 'j': not supported"):
             run_gams(head + "Set j(s) /b/;" + mode + "Set k(s<) /a/;")
+
+    def test_multir_singleton_domain_without_loss(self):
+        head = "Set i /a,b/; Singleton Set s(i) /b/; "
+        mode = "\n$offStrictSingleton\n$onMultiR\n"
         # The same element stays the first one, or there is nothing to lose
         for data in ("/a,b/", "/b,a/", "/a/"):
             with self.subTest(data=data):
@@ -742,6 +756,16 @@ class MacroTests(TreeCase):
         with self.assertRaises(OpenGAMSError):
             run_gams("Scalar a /1/;\n$macro a 2\nScalar b; b = a;\n")
 
+    @unittest.skipUnless(RUST, "the Python engine joins the comment line to the macro")
+    def test_comment_line_in_a_continued_macro(self):
+        # The section on macros does not say whether the comment ends the macro, belongs to it or is left out.
+        with self.assertRaises(LexError) as caught:
+            run_gams("scalar a;\n$macro update \\\n a=1; \\\n* previous formula\n a=2;\nupdate\n")
+        self.assertEqual(caught.exception.line, 4)
+        self.assertIn("Move it above the $macro", caught.exception.message)
+        ctx = run_gams("scalar a;\n* previous formula\n$macro update \\\n a=1; \\\n a=a \\\n *6;\nupdate\n")
+        self.assertEqual(ctx.params["a"].values[()], 6.0)
+
     def test_macro_from_include_is_visible(self):
         base = self.tree({"lib.gms": "$macro twice(x) 2*(x)\n"})
         ctx = run_gams("$include lib\nscalar y; y = TWICE(4);\n", base_dir=base)
@@ -785,6 +809,52 @@ class GdxAndEmbeddedTests(TreeCase):
                          [("gdxin", 2, False), ("load", 3, False), ("gdxin", 4, False)])
         self.assertEqual(pre.actions[0].text, "data.gdx")
         self.assertEqual(pre.pending, pre.actions)
+
+    @unittest.skipUnless(RUST, "new features are only in the Rust engine")
+    def test_gdxloadall(self):
+        """"It compares the list of previous declared symbols with the symbols in the GDX file and loads all symbols
+        that match. Symbols in GDX that don't exist in GAMS are just ignored." The example is the one of the User's
+        Guide: https://www.gams.com/latest/docs/UG_DollarControlOptions.html#DOLLARgdxloadall"""
+        base = self.tree()
+        run_gams("Sets i / a, b /, j / c, d /, other / e /; Parameters c(i,j) / a.c 1, b.d 2 /, f / 90 /;\n"
+                 "Variable x(i); x.up(i) = 5; x.l('b') = 3; Set k(i) / a /; Alias (i,ii);\n"
+                 "execute_unload 'trnsport.gdx', c, f, x, i, j, other, k, ii;", base_dir=base, allow_file_io=True)
+
+        def load(source):
+            return run_gams(source, base_dir=base, allow_file_io=True)
+
+        ctx = load("Set i,j,k;\nParameter c(i,j);\n$gdxLoadAll trnsport.gdx\nScalar n; n = card(i) + 10*card(k);")
+        self.assertEqual(ctx.params["c"].values, {("a", "c"): 1.0, ("b", "d"): 2.0})
+        self.assertEqual(ctx.params["n"].values[()], 12.0)
+        self.assertNotIn("f", ctx.params)
+        ctx = load("Set i; Alias (i,ii); Variable x(i);\n$gdxLoadAll trnsport\nScalar n; n = sum(ii, x.up(ii) + x.l(ii));")
+        self.assertEqual(ctx.params["n"].values[()], 13.0)
+        # A set of the file with the name of an alias here, as with $load
+        for declared in ("Set s, j; Parameter c(s,j); Alias (s,i);", "Set j; Set s; Alias (s,i); Parameter c(i,j);"):
+            with self.subTest(declared):
+                ctx = load(f"{declared}\n$gdxLoadAll trnsport\nScalar n; n = sum((i,j), c(i,j)) + 10*card(s);")
+                self.assertEqual(ctx.params["n"].values[()], 23.0)
+        run_gams("Sets i / a /, k / a, b /; execute_unload 'two.gdx', i, k;", base_dir=base, allow_file_io=True)
+        with self.assertLogs("opengams", "WARNING") as said:
+            ctx = load("Set i; Alias (i,k);\n$gdxLoadAll two.gdx\nScalar n; n = card(i);")
+        self.assertEqual(ctx.params["n"].values[()], 1.0)
+        self.assertIn("the set k of the file is left out, since it is an alias of i here", "\n".join(said.output))
+        # A variable of the file is no set, as $load says too; its labels are not those of the set by chance.
+        run_gams("Set sec / a /; Variable i(sec); i.l(sec) = 12; Scalar rate / 7 /; Set k / a /;\n"
+                 "execute_unload 'kinds.gdx', sec, i, rate, k;", base_dir=base, allow_file_io=True)
+        for declared, name in (("Set sec; Alias (sec,i);", "i"), ("Alias (*,k);", "k")):
+            for directive in ("$gdxLoadAll kinds.gdx", f"$gdxin kinds.gdx\n$load {name}"):
+                with self.subTest(declared=declared, directive=directive), \
+                        self.assertRaisesRegex(OpenGAMSError, rf"\b{name}\b"):
+                    load(f"{declared} Scalar rate;\n{directive}")
+        # The records outside of the domain are left out, as with $load
+        self.assertEqual(load("Set i / a /, j; Parameter c(i,j);\n$onMulti\n$gdxLoadAll trnsport.gdx").params["c"].values,
+                         {("a", "c"): 1.0, ("b", "d"): 2.0})
+        for source in ("Set i / a /;\n$gdxLoadAll trnsport.gdx", "Parameter i;\n$gdxLoadAll trnsport.gdx",
+                       "Set i;\n$gdxLoadAll trnsport.gdx i", "Set i;\n$gdxLoadAll", "Set i;\n$gdxLoadAll no.gdx"):
+            with self.subTest(source=source), self.assertRaises(OpenGAMSError) as caught:
+                load(source)
+            self.assertEqual(caught.exception.line, 2)
 
     def test_load_without_gdxin(self):
         for src in ("$load a\n", "$gdxin d.gdx\n$gdxin\n$load a\n", "$gdxout o.gdx\n$load a\n"):
@@ -1137,6 +1207,31 @@ class SystemVariables(Base):
         sep, filesys, release = out[0].split("|")
         self.assertEqual((sep, filesys), (os.sep, "MSNT" if os.name == "nt" else "UNIX"))
         self.assertRegex(release, r"^\d+\.\d+$")
+
+    @unittest.skipUnless(RUST, "new features are only in the Rust engine")
+    def test_options_that_the_call_does_not_set(self):
+        """"If we do not specify the option on the command line we will get the default value for option page size and
+        page width. %gams.mip% remains empty." "We can either use the short or long name."
+        https://www.gams.com/latest/docs/UG_DollarControlOptions.html (Command Line Parameters in String Comparison Tests)"""
+        def text(name, **args):
+            return run_gams(f"Set s / a '%gams.{name}%' /;", gams_args=args).sets["s"].element_descs.get(("a",), "")
+
+        for name, args, want in (("jt", {}, ""), ("jobTrace", {}, ""), ("ide", {}, "0"), ("ps", {}, "0"),
+                                 ("pageWidth", {}, "32767"), ("jt", {"jobTrace": "run 1"}, "run 1"),
+                                 ("jobTrace", {"jt": "run 1"}, "run 1"), ("pageSize", {"PS": "60"}, "60"),
+                                 ("pw", {"-pw": "123"}, "123"), ("pw", {"-pageWidth": "123"}, "123"), ("jt", {"/JT": "run 1"}, "run 1")):
+            with self.subTest(name=name, args=args):
+                self.assertEqual(text(name, **args), want)
+        self.assertEqual(run_gams("Scalar a / 1 /;\n$if not x%gams.jt%==x $exit\na = 2;").params["a"].values[()], 2.0)
+
+    def test_directories_by_either_name(self):
+        with tempfile.TemporaryDirectory() as root:
+            for names in (("workDir", "wDir"), ("scrDir", "sd")):
+                for given in (*names, f"-{names[0]}"):
+                    for name in names:
+                        with self.subTest(given=given, name=name):
+                            self.assertEqual(log(f"$log %gams.{name}%\n", base_dir=root, gams_args={given: "sub"}),
+                                             [os.path.join(root, "sub", "")])
 
     def test_unknown_system_and_gams_names_raise(self):
         for ref in ("%system.nosuchthing%", "%gams.nosuchthing%"):

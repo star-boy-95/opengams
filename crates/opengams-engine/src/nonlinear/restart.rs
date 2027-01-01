@@ -1,12 +1,15 @@
-//! A small square system can fail from the start of the model although
+//! A square system can fail from the start of the model although
 //! it has a solution. After everything else has failed, try starts with
 //! all variables near a few sizes. A new start can only add a solution.
 //! Without one the first result stands.
-use super::{Claim, Instant, Problem, Solve, System, local::SMALL, quadratic, solve_from};
+use super::{
+    Claim, Instant, Problem, Solve, System, dependent, local::SMALL, quadratic, solve_from,
+};
 use crate::IpoptTolerances;
 use crate::algebra::Step;
 use crate::error::Result;
 use crate::generate::Row;
+use crate::mcp::{Budget, sparse};
 use crate::results::Solution;
 use crate::tape::enclosure::original_in_box;
 
@@ -31,11 +34,93 @@ fn bound(p: &Problem, maximize: bool) -> Option<(usize, f64)> {
 
 /// Everything the solvers do from the start of the model comes first.
 /// Only a model that is still open afterwards gets another form or start.
+///
+/// Unless the program names its solver, Newton's method looks for a
+/// solution as well. It takes over only where the solvers find none: a
+/// model can have several solutions, and Newton's steps may lead to
+/// another one than the search that respects bounds and objective. Not
+/// even its digits are used otherwise: the next solve starts from them,
+/// and 1e-10 can decide which solution that one finds. It runs first
+/// because the solvers can use up all of the time.
 pub(crate) fn solve_with_restarts(
     p: &Problem,
     s: &Solve,
     second: super::Second,
+    named: bool,
     targets: Option<IpoptTolerances>,
+) -> Result<Solution> {
+    let found = searched(p, s, second, named, targets)?;
+    Ok(super::at_bounds(p, s, found))
+}
+
+fn searched(
+    p: &Problem,
+    s: &Solve,
+    second: super::Second,
+    named: bool,
+    targets: Option<IpoptTolerances>,
+) -> Result<Solution> {
+    let started = Instant::now();
+    if named {
+        let first = general(p, s, second, targets, true)?;
+        let first = super::sharp(p, s, first, || super::newton::attempt(p, s).solution);
+        if dependent::overfull(p, s, &first) {
+            return dependent::reduced(p, s, second, targets, first, started);
+        }
+        return Ok(first);
+    }
+    let newton = super::newton::attempt(p, s);
+    let seconds = p.options.get("reslim").copied().unwrap_or(60.);
+    let used = started.elapsed().as_secs_f64();
+    // A restart of a large system must not displace a root already
+    // found by Newton on the original start.
+    let restart = newton.solution.is_none() || p.cols.len().max(p.rows.len()) <= SMALL;
+    let steps = p.options.get("iterlim").copied().unwrap_or(100_000.);
+    let enough = newton.solution.as_ref();
+    let enough = enough.map(|found| super::newton::enough(found.refined));
+    let result = if enough.is_some() || used > 0.01 * seconds {
+        let mut rest = p.clone();
+        let mut left = (seconds - used).max(0.);
+        if let Some((most, share)) = enough {
+            left = left.min(share * seconds);
+            let steps = steps.min(f64::from(most));
+            rest.options.insert("iterlim".into(), steps);
+        }
+        rest.options.insert("reslim".into(), left);
+        general(&rest, s, second, targets, restart)
+    } else {
+        general(p, s, second, targets, restart)
+    };
+    if let Some(root) = newton.solution {
+        return match result {
+            // Unbounded is an answer, too.
+            Ok(first) if matches!(first.model_status, 1..=3 | 16) => {
+                Ok(super::sharp(p, s, first, || Some(root)))
+            }
+            _ => Ok(root),
+        };
+    }
+    let mut result = super::sharp(p, s, result?, || None);
+    if dependent::overfull(p, s, &result) {
+        result = dependent::reduced(p, s, second, targets, result, started)?;
+    }
+    if !matches!(result.model_status, 1 | 2 | 16)
+        && let Some(why) = newton.misfit
+    {
+        if !result.message.is_empty() {
+            result.message.push(' ');
+        }
+        result.message.push_str(&why);
+    }
+    Ok(result)
+}
+
+fn general(
+    p: &Problem,
+    s: &Solve,
+    second: super::Second,
+    targets: Option<IpoptTolerances>,
+    restart: bool,
 ) -> Result<Solution> {
     let started = Instant::now();
     let first = super::solve(p, s, second, targets)?;
@@ -44,6 +129,9 @@ pub(crate) fn solve_with_restarts(
         && let Some(rest) = crate::proof::without_constant_rows(p)
     {
         return super::solve(&rest, s, second, targets);
+    }
+    if !restart {
+        return Ok(first);
     }
     square(p, s, first, started, targets)
 }
@@ -56,25 +144,26 @@ fn square(
     targets: Option<IpoptTolerances>,
 ) -> Result<Solution> {
     if !matches!(s.kind.as_str(), "cns" | "nlp")
+        || !p.ipopt.is_empty()
         || !matches!(first.model_status, 5 | 6 | 7 | 12)
         || matches!(first.solve_status, 2 | 3)
-        || p.cols.len().max(p.rows.len()) > SMALL
-        || super::unreachable(p)
     {
         return Ok(first);
     }
-    let mut system = p.clone();
+    let n = p.cols.len().max(p.rows.len());
+    let large = n > SMALL;
     let limit = if s.kind == "nlp" {
         let Some((i, slope)) = bound(p, s.maximize) else {
             return Ok(first);
         };
-        system.rows[i].sense = "e";
         Some((i, slope))
     } else {
         None
     };
-    let equations = system.rows.iter().filter(|r| r.sense == "e").count();
-    if equations != p.cols.iter().filter(|v| v.lo != v.up).count() {
+    let equations = p.rows.iter().filter(|r| r.sense == "e").count() + usize::from(limit.is_some());
+    if equations != p.cols.iter().filter(|v| v.lo != v.up).count()
+        || super::unreachable(p).is_some()
+    {
         return Ok(first);
     }
     let cns = Solve {
@@ -83,25 +172,51 @@ fn square(
         ..s.clone()
     };
     let option = |name: &str, default| p.options.get(name).copied().unwrap_or(default);
-    for size in STARTS {
+    // Give retries together one additional second per thousand rows
+    // or columns, capped even if the model has no short resource limit.
+    let remaining = option("reslim", 60.) - started.elapsed().as_secs_f64();
+    let seconds = if large {
+        remaining.min(2. + n as f64 / 1000.).min(12.)
+    } else {
+        remaining
+    };
+    if seconds <= 0. || first.iterations >= option("iterlim", 100_000.) as i32 {
+        return Ok(first);
+    }
+    let budget = Budget::new(seconds, STEPS);
+    let mut system = p.clone();
+    if let Some((i, _)) = limit {
+        system.rows[i].sense = "e";
+    }
+    for size in large.then_some(0.).into_iter().chain(STARTS) {
         let steps = option("iterlim", 100_000.) as i32 - first.iterations;
-        let seconds = option("reslim", 60.) - started.elapsed().as_secs_f64();
+        let seconds = budget.left();
         if steps <= 0 || seconds <= 0. {
             break;
         }
         for v in &mut system.cols {
             v.initial = if v.up <= 0. { -size } else { size }.max(v.lo).min(v.up);
         }
+        if large
+            && system
+                .cols
+                .iter()
+                .zip(&p.cols)
+                .all(|(a, b)| a.initial == b.initial)
+        {
+            continue;
+        }
         let steps = f64::from(steps.min(STEPS));
         system.options.insert("iterlim".into(), steps);
         system.options.insert("reslim".into(), seconds);
         // What a trial cannot decide is no reason to lose the first result.
-        let Ok(super::Attempt::Final(mut trial)) = solve_from(&system, &cns, false, targets, false)
+        let Ok(super::Attempt::Final(mut trial)) =
+            solve_from(&system, &cns, false, targets, false, None)
         else {
             continue;
         };
         first.iterations = first.iterations.saturating_add(trial.iterations);
-        if trial.model_status != 16 || true_root(&system, &trial.primal) != Some(true) {
+        if trial.model_status != 16 || true_root(&system, &trial.primal, &budget) != Some(true) {
             continue;
         }
         if let Some((i, slope)) = limit
@@ -170,7 +285,7 @@ fn correction(slopes: &[f64], residuals: &[f64], n: usize) -> Option<Vec<f64>> {
 /// close by. IPOPT also stops where a residual only comes near to zero,
 /// or beside a point at which a function has no value. All functions
 /// need values everywhere around the solution.
-fn true_root(p: &Problem, x: &[f64]) -> Option<bool> {
+fn true_root(p: &Problem, x: &[f64], budget: &Budget) -> Option<bool> {
     let free: Vec<_> = (0..p.cols.len())
         .filter(|&j| p.cols[j].lo != p.cols[j].up)
         .collect();
@@ -180,23 +295,43 @@ fn true_root(p: &Problem, x: &[f64]) -> Option<bool> {
     let mut point = x.to_vec();
     let mut converged = false;
     for _ in 0..4 {
-        let mut slopes = Vec::with_capacity(rows.len() * n);
+        let mut slopes = Vec::with_capacity(rows.len());
         let mut residuals = Vec::with_capacity(rows.len());
         for r in &rows {
             let at = r.evaluate(&point)?;
             residuals.push(r.accurate(&point, &at));
-            let slope = |(j, u): (&usize, &f64)| at.gradient.get(j).map_or(0., |g| g * u);
-            slopes.extend(free.iter().zip(&size).map(slope));
+            let row: sparse::Row = at
+                .gradient
+                .iter()
+                .filter_map(|(&j, g)| {
+                    let k = free.binary_search(&j).ok()?;
+                    Some((k, g * size[k]))
+                })
+                .collect();
+            slopes.push(row);
         }
         // A flat row has to be exactly zero.
         converged = residuals
             .iter()
-            .zip(slopes.chunks(n))
-            .all(|(r, row)| r.abs() <= ROUNDING * row.iter().map(|g| g.abs()).sum::<f64>());
+            .zip(&slopes)
+            .all(|(r, row)| r.abs() <= ROUNDING * row.iter().map(|(_, g)| g.abs()).sum::<f64>());
         if converged {
             break;
         }
-        let step = correction(&slopes, &residuals, n)?;
+        // A dense pseudoinverse is affordable only on small systems.
+        // If a large Jacobian is singular, decline the correction. The
+        // next evaluation still has to meet the same rounding test.
+        let step = if n > SMALL {
+            sparse::factor(slopes, budget).ok()??.solve(residuals)?
+        } else {
+            let mut dense = vec![0.; n * rows.len()];
+            for (i, row) in slopes.iter().enumerate() {
+                for &(j, g) in row {
+                    dense[i * n + j] = g;
+                }
+            }
+            correction(&dense, &residuals, n)?
+        };
         for ((&j, d), u) in free.iter().zip(step).zip(&size) {
             point[j] -= d * u;
             if (point[j] - x[j]).abs() > 1e-5 * u || !point[j].is_finite() {
@@ -281,6 +416,30 @@ mod tests {
     }
 
     #[test]
+    fn a_large_system_restarts_within_the_original_limits() {
+        let model = |options: &str| {
+            format!(
+                "set i /i1*i520/; variable x(i); equation e(i);
+             e(i).. x(i)**3-2*x(i)+2+0.01*x(i-1)=e=0;
+             x.l(i)=29; model m/all/; {options} solve m using cns;"
+            )
+        };
+        let Some(out) = solve(&model("")) else { return };
+        assert_eq!(out["model_status"], 16);
+        let mut previous = 0.;
+        let root = out["primal"].as_array().unwrap();
+        assert_eq!(root.len(), 520);
+        for value in root {
+            let x = value.as_f64().unwrap();
+            assert!((x.powi(3) - 2. * x + 2. + 0.01 * previous).abs() < 1e-8);
+            previous = x;
+        }
+        let limited = solve(&model("m.iterlim=1;")).unwrap();
+        assert_eq!(limited["solve_status"], 2);
+        assert_ne!(limited["model_status"], 16);
+    }
+
+    #[test]
     fn an_inequality_on_the_objective_alone_is_met_exactly() {
         let Some(out) = solve(&format!("{SYSTEM} model m/all/; solve m using nlp min z;")) else {
             return;
@@ -307,9 +466,7 @@ mod tests {
     fn a_residual_close_to_zero_is_not_a_root() {
         use crate::algebra::{Step::*, fold};
         use crate::arithmetic::Op;
-        if !opengams_native::precise::available()
-            || opengams_native::dense::symmetric(vec![1.], 1).is_err()
-        {
+        if !opengams_native::precise::available() || !opengams_native::nonlinear::available() {
             return;
         }
         let problem = |expression: Vec<crate::algebra::Step>| {
@@ -347,8 +504,12 @@ mod tests {
                 Binary(Op::Add),
             ])
         };
-        assert_eq!(super::true_root(&square(1e-9), &[0.]), Some(false));
-        assert_eq!(super::true_root(&square(-1.), &[1. + 1e-8]), Some(true));
+        let budget = super::Budget::new(1., 4);
+        assert_eq!(super::true_root(&square(1e-9), &[0.], &budget), Some(false));
+        assert_eq!(
+            super::true_root(&square(-1.), &[1. + 1e-8], &budget),
+            Some(true)
+        );
         // A root at the edge of the domain has no values on one side.
         let edge = problem(vec![
             Column(0),
@@ -356,7 +517,7 @@ mod tests {
             Number(5e-4),
             Binary(Op::Sub),
         ]);
-        assert_ne!(super::true_root(&edge, &[2.5e-7]), Some(true));
+        assert_ne!(super::true_root(&edge, &[2.5e-7], &budget), Some(true));
     }
 
     #[test]
@@ -373,7 +534,7 @@ mod tests {
         };
         assert_eq!(out["model_status"], 2, "{out}");
         assert_eq!(out["objective"], 3.);
-        assert_eq!(out["equation_levels"], json!([3., 0., 0.]));
-        assert_eq!(out["duals"], json!([1., 0., 0.]));
+        assert_eq!(out["equation_levels"], json!([3.]));
+        assert_eq!(out["duals"], json!([1.]));
     }
 }

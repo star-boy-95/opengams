@@ -15,17 +15,13 @@ Semantics follow the public GAMS documentation, chapter "Dollar Control Options"
 
 from __future__ import annotations
 
-import atexit
 import functools
 import logging
 import os
 import random
 import re
-import shutil
-import tempfile
 from bisect import bisect_right
 from contextlib import contextmanager
-from contextvars import ContextVar
 from dataclasses import dataclass, field, replace
 from typing import (
     TYPE_CHECKING, Any, Callable, Collection, Container, Iterator, Mapping, NamedTuple, NoReturn, Optional, Union,
@@ -41,7 +37,7 @@ from opengams.gdx.exchange import (
 from opengams.gdx.model import EPS, GdxSymbol, Key, fold_label, is_eps
 from opengams.lang.ctexpr import CTExpr, CTExprError, format_number
 from opengams.lang.embedded import EmbeddedPython, PythonGlobals
-from opengams.lang.external import ignore_case, read_source, run_command
+from opengams.lang.external import call_option_notice, call_options, ignore_case, option_name, read_source, run_command, scratch_dir
 from opengams.lang.symbols import APOSTROPHE, SymbolScanner
 
 if TYPE_CHECKING:
@@ -114,6 +110,11 @@ _PREDICATES = frozenset(
 
 _DIRECTIVE = re.compile(r"([ \t]*)(\$\$?)([ \t]*)([A-Za-z]\w*)((?:\.\w+)*)")
 _VARIABLE = re.compile(r"%(?:([0-9]+)|(\*)|([A-Za-z_]\w*(?:\.\w+)?)%)")
+def _env_name(name: str) -> str:
+    """On Windows an environment variable has one name, whatever its case."""
+    return name.upper() if os.name == "nt" else name
+
+
 _UNRESOLVED_ENV = re.compile(r"%sysenv\.(\w+)%", re.IGNORECASE)
 _CODE_TOKEN = re.compile(r"""'[^']*'|"[^"]*"|[A-Za-z_]\w*|\d[\w.]*|.""", re.DOTALL)
 _BODY_TOKEN = re.compile(r"""(&&|&)?([A-Za-z_]\w*)|&&?|'[^']*'|"[^"]*"|\d[\w.]*|.""", re.DOTALL)
@@ -313,30 +314,6 @@ class _Frame:
     labels: Optional[list[tuple[int, str, list[int]]]] = None  # see Preprocessor._labels
 
 
-_scratch_override: ContextVar[Optional[str]] = ContextVar("_scratch_override", default=None)
-
-
-@contextmanager
-def use_scratch_dir(path: str) -> Iterator[None]:
-    token = _scratch_override.set(path)
-    try:
-        yield
-    finally:
-        _scratch_override.reset(token)
-
-
-def scratch_dir() -> str:
-    """Use the process scratch directory unless the current run supplies one."""
-    return _scratch_override.get() or _process_scratch_dir()
-
-
-@functools.lru_cache(maxsize=None)
-def _process_scratch_dir() -> str:
-    path = tempfile.mkdtemp(prefix="opengams-")
-    atexit.register(shutil.rmtree, path, ignore_errors=True)
-    return path
-
-
 def _unquote(text: str) -> str:
     text = text.strip()
     if len(text) >= 2 and text[0] in "'\"" and text[-1] == text[0]:
@@ -369,14 +346,16 @@ class Preprocessor:
         dry_run: bool = False,
         gams_args: Optional[Mapping[str, str]] = None,
         env: Optional[Mapping[str, str]] = None,
+        applied: Optional[Collection[str]] = None,
     ) -> None:
         self.work_dir = os.path.abspath(base_dir or os.getcwd())
         self.allow_file_io = allow_file_io
         self.allow_exec = allow_exec
         self.dry_run = dry_run
-        self.env: dict[str, Optional[str]] = dict(env or {})  # None marks a dropped variable
-        self.gams_args = {k.lower(): str(v) for k, v in (gams_args or {}).items() if not k.startswith("--")}
-        self.double_dash = {k[2:].lower(): str(v) for k, v in (gams_args or {}).items() if k.startswith("--")}
+        self.env: dict[str, Optional[str]] = {_env_name(k): v for k, v in (env or {}).items()}  # None marks a dropped variable
+        given = call_options(gams_args)
+        self.gams_args = {k: str(v) for k, v in given.items() if not k.startswith("--")}
+        self.double_dash = {k[2:]: str(v) for k, v in given.items() if k.startswith("--")}
 
         self._dd_pending: set[str] = set()
         self._dd_read: set[str] = set()
@@ -394,6 +373,10 @@ class Preprocessor:
         self.result = PreprocessedSource("", "", None, self.out, env=self.env, global_vars=self.global_vars)
         if self.gams_args.get("digit", "").lower() == "on":
             self._switch("digit", True)
+        for key, value in self.gams_args.items():
+            if (text := call_option_notice(key, value, applied)) is not None:
+                self.result.log.append(text)
+                logger.warning("%s", text)
         self._scanner = SymbolScanner(self.result.modes)
         self._unscanned: list[tuple[str, int]] = []  # code and its line in the output
         self.virtual_files: dict[str, str] = {}
@@ -713,7 +696,8 @@ class Preprocessor:
             if family == "system":
                 return self._system_variable(key)
             if family == "gams":
-                return self._gams_option(key)
+                value = self._gams_option(key)
+                return self._note(name, value) if option_name(key) in self.gams_args else value
             if family in _CONSTANTS:
                 if key not in _CONSTANTS[family]:
                     self._fail(f"Unknown constant {match[0]}")
@@ -766,7 +750,7 @@ class Preprocessor:
         self._fail(f"Unsupported system variable %system.{key}%")
 
     def _gams_option(self, key: str) -> str:
-        key = "wdir" if key == "workdir" else key
+        key = option_name(key)
         if key in self.gams_args:
             value = self.gams_args[key]
             is_dir = key in ("scrdir", "wdir", "optdir")
@@ -779,8 +763,8 @@ class Preprocessor:
         self._fail(f"GAMS option %gams.{key}% is not set (pass it with --gams-arg {key}=value)")
 
     def _environment(self, name: str) -> Optional[str]:
-        if name in self.env:
-            return self.env[name]
+        if _env_name(name) in self.env:
+            return self.env[_env_name(name)]
         self._require_file_io(f"%sysenv.{name}%")  # the process environment may hold secrets
         value = os.environ.get(name)
         if value is None:  # like Windows, where MANAGE-WB sets nutcont and reads nutCont
@@ -843,7 +827,7 @@ class Preprocessor:
         key, value = _take_word(text[end:])
         if not key:
             self._fail("$setenv needs a variable name")
-        self.env[key] = _unquote(value)
+        self.env[_env_name(key)] = _unquote(value)
         self._emit("")
 
     def _drop(self, target: Optional[dict[str, Any]], text: str, end: int) -> None:
@@ -864,7 +848,7 @@ class Preprocessor:
         self._drop(self.global_vars, text, end)
 
     def _do_dropenv(self, name: str, tag: str, text: str, end: int) -> None:
-        self.env[_take_word(text[end:])[0]] = None
+        self.env[_env_name(_take_word(text[end:])[0])] = None
         self._drop(None, text, end)
 
     def _evaluate(self, target: dict[str, str], name: str, tag: str, text: str, end: int) -> None:
@@ -1198,7 +1182,8 @@ class Preprocessor:
                 self._assume(f"{name!r} is taken to be empty: it is written by code that has not been run")
                 self._emit("")
                 return
-            self._fail(f"${directive} file not found: {name}")
+            hint = '. Put filenames with spaces in double quotes, e.g. "tax rates.inc".' if directive == "include" else ""
+            self._fail(f"${directive} file not found: {name}{hint}")
         if not self.modes.get("recurse") and any(f.path == path for f in self.frames):
             self._fail(f"Circular ${directive} detected: {name}")
         if len(self.frames) >= MAX_INCLUDE_DEPTH:
@@ -1210,7 +1195,9 @@ class Preprocessor:
                 source = read_source(path)
             except OSError as exc:
                 self._fail(f"Cannot read {name}: {exc}")
-        shown = os.path.relpath(path, self.work_dir)
+        if "curdir" in self.gams_args and not self.dry_run:
+            self._print(f"${directive} {name}: using {path}")
+        shown = os.path.relpath(path, self.work_dir) if os.path.splitdrive(path)[0] == os.path.splitdrive(self.work_dir)[0] else path
         if shown.startswith(".."):
             shown = path
         chain = self.frame.chain + ((self.frame.name, self.frame.line),)
@@ -2132,6 +2119,7 @@ def preprocess_gams(
     dry_run: bool = False,
     gams_args: Optional[Mapping[str, str]] = None,
     env: Optional[Mapping[str, str]] = None,
+    applied: Optional[Collection[str]] = None,
 ) -> PreprocessedSource:
     """Preprocess GAMS source text.
 
@@ -2140,6 +2128,7 @@ def preprocess_gams(
     for a scoped %n%). ``env`` overrides the process environment for %sysenv.x%.
     ``dry_run`` records $call without running it and keeps $onecho output in memory;
     it still needs ``allow_exec`` for sources that contain $call or embedded code.
+    ``applied`` names the call options that the ``opengams`` command has set; see ``call_option_notice``.
     """
-    preprocessor = Preprocessor(base_dir, allow_file_io, allow_exec, dry_run, gams_args, env)
+    preprocessor = Preprocessor(base_dir, allow_file_io, allow_exec, dry_run, gams_args, env, applied)
     return preprocessor.run(source, filename)

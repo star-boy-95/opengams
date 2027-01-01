@@ -10,7 +10,7 @@ mod repeated;
 mod witness;
 use crate::algebra::Step;
 use crate::arithmetic::Op;
-use crate::generate::Problem;
+use crate::generate::{Problem, Row};
 use crate::tape::enclosure::{Range, apply};
 use crate::tape::{Program, compile::Action, kernel::Kernel};
 use opengams_native::precise::Binary as B;
@@ -25,6 +25,12 @@ use std::collections::{BTreeMap, BTreeSet};
 const ONE: usize = usize::MAX;
 const CONSTANT: [usize; 2] = [ONE, ONE];
 const LIMIT: usize = 2_000_000;
+/// Work per step of the text, as long as no sums are multiplied.
+const LINEAR: usize = 2;
+/// Work in a second, on a slow machine.
+const SPEED: f64 = 1e6;
+/// Memory for each step of the longest row.
+const BYTES: u64 = 500;
 
 #[derive(Clone, Copy)]
 struct Atom {
@@ -52,6 +58,9 @@ struct Atoms {
     used: usize,
     missing: bool,
     elided_power: bool,
+    /// Enclose every number as the decimal that was written, like the
+    /// exact rows do, and not only as its nearest float.
+    decimals: bool,
 }
 impl Atoms {
     fn next(&mut self) -> Option<&Atom> {
@@ -239,6 +248,15 @@ impl Poly {
         }
         Self::scalar(Range::number(x)?)
     }
+    /// A number as its decimal, which the exact rows use as well. A tie
+    /// between two rows must not depend on the rounding of a literal.
+    fn written(x: f64) -> Option<Self> {
+        let exact = super::decimal(x)?;
+        let [n, d] = [exact.numer(), exact.denom()].map(|v| super::Q::from_integer(v.clone()));
+        let ([a, b], [c, e]) = (super::outward_pair(&n)?, super::outward_pair(&d)?);
+        let ends = |lo, hi| Some(Range::number(lo)?.hull(Range::number(hi)?));
+        Self::scalar(ends(a, b)?.binary(B::Div, &ends(c, e)?)?)
+    }
     fn scalar(x: Range) -> Option<Self> {
         let mut a = Self::default();
         a.add(CONSTANT, x)?;
@@ -328,6 +346,7 @@ impl Poly {
         let mut stack: Vec<Self> = Vec::new();
         for (i, &op) in ops.iter().enumerate() {
             let value = match op {
+                Step::Number(x) if atoms.decimals && x != 0. => Self::written(x)?,
                 Step::Number(x) => Self::number(x)?,
                 Step::Column(j) => Self::column(j)?,
                 Step::Absent(j) => Self::column((ONE - 1).checked_sub(j)?)?,
@@ -468,11 +487,11 @@ impl Poly {
 /// or bounded uniformly over the entire domain, even for an unused column.
 pub(crate) fn affine_agreement(
     p: &Problem,
-    row: &crate::generate::Row,
+    row: &Row,
     constant: f64,
     tolerance: f64,
 ) -> Option<bool> {
-    let mut budget = LIMIT;
+    let mut budget = work_limit([row], time_limit(p));
     let mut atoms = Atoms::default();
     let mut original = Poly::original(&row.expression, p, &mut budget, &mut atoms)?;
     if original.terms.keys().any(|k| k[1] != ONE) {
@@ -523,13 +542,57 @@ pub(crate) fn affine_agreement(
     Some(l.abs().max(h.abs()) <= tolerance)
 }
 
+/// The work allowed for a comparison of these rows in so many seconds. A
+/// table of coefficients is no product of sums, so its size alone does not
+/// end the comparison. A single row of that size needs memory for its terms.
+fn work_limit<'a>(rows: impl IntoIterator<Item = &'a Row>, seconds: f64) -> usize {
+    let (mut all, mut longest) = (0, 0);
+    for r in rows {
+        let steps = r.expression.len() + r.folded.len();
+        all += steps;
+        longest = longest.max(steps);
+    }
+    let fits = |free: u64| longest as u64 * BYTES <= free / 2;
+    if longest > LIMIT && !opengams_native::memory::available().is_some_and(fits) {
+        return LIMIT;
+    }
+    // Without time left this conversion gives zero.
+    LIMIT + (LINEAR * all).min((seconds * SPEED) as usize)
+}
+
+/// The time limit of a solve.
+fn time_limit(p: &Problem) -> f64 {
+    p.options.get("reslim").copied().unwrap_or(60.)
+}
+
 /// Expand the folded actions independently, with checked work limits on
 /// outer products. An inconclusive comparison leaves the verdict open.
 pub(crate) fn unchanged(p: &Problem, t: &mut Program, x: &[f64], claim: Claim<'_>) -> Option<bool> {
+    unchanged_within(p, t, x, claim, time_limit(p))
+}
+
+/// The same if only so many seconds are left.
+pub(crate) fn unchanged_within(
+    p: &Problem,
+    t: &mut Program,
+    x: &[f64],
+    claim: Claim<'_>,
+    seconds: f64,
+) -> Option<bool> {
+    let budget = work_limit(&p.rows, seconds);
+    compare(p, t, x, claim, budget)
+}
+
+fn compare(
+    p: &Problem,
+    t: &mut Program,
+    x: &[f64],
+    claim: Claim<'_>,
+    mut budget: usize,
+) -> Option<bool> {
     let Activities::Checked(limits) = claim.limits(p, t, x)? else {
         return Some(false);
     };
-    let mut budget = LIMIT;
     for ((r, &root), tol) in p
         .rows
         .iter()
@@ -1005,6 +1068,65 @@ mod tests {
     }
 
     #[test]
+    fn only_the_rounding_of_a_constant_may_be_left_out() {
+        use Step::*;
+        if !opengams_native::precise::available() {
+            return;
+        }
+        // sqr(x) + 1e10/3, and the same with a factor of 1/3 that has lost
+        // 1e-16 of it.
+        let row = |tail: &[Step]| {
+            let mut ops = vec![Column(0), Function("sqr")];
+            ops.extend(tail);
+            single_row(ops, 10.)
+        };
+        let third = [Number(1e10), Number(3.), Binary(Op::Div), Binary(Op::Add)];
+        let (p, mut t) = row(&third);
+        let tols = [1e-7];
+        let plain = unchanged(&p, &mut t, &[1.], Claim::Minimum(&tols));
+        assert_eq!(plain, Some(false));
+        let scaled = |p: &Problem, t: &mut Program| unchanged(p, t, &[1.], Claim::Scaled(&tols, 0));
+        assert_eq!(scaled(&p, &mut t), Some(true));
+        // Here the slope of x is lost, not a constant.
+        let slope = [
+            Number(1e10),
+            Binary(Op::Add),
+            Column(0),
+            Number(1.),
+            Number(1e-17),
+            Binary(Op::Add),
+            Number(1.),
+            Binary(Op::Sub),
+            Number(1e17),
+            Binary(Op::Mul),
+            Binary(Op::Mul),
+            Binary(Op::Add),
+        ];
+        let (p, mut t) = row(&slope);
+        assert_ne!(scaled(&p, &mut t), Some(true));
+    }
+
+    #[test]
+    fn a_rounded_base_of_a_variable_power_is_bounded() {
+        use Step::*;
+        if !opengams_native::precise::available() {
+            return;
+        }
+        let rounded = vec![
+            Column(0),
+            Number(3.),
+            Binary(Op::Div),
+            Column(0),
+            Binary(Op::Pow),
+        ];
+        let (p, mut t) = single_row(rounded, 1e9);
+        let local = || Claim::Minimum(&[1e-6]);
+        assert_eq!(unchanged(&p, &mut t, &[2.], local()), Some(true));
+        // At 0 the base has no logarithm.
+        assert_ne!(unchanged(&p, &mut t, &[0.], local()), Some(true));
+    }
+
+    #[test]
     fn equivalent_spellings_of_a_shifted_square_still_cancel() {
         use Step::*;
         if !opengams_native::precise::available() {
@@ -1089,6 +1211,62 @@ mod tests {
     }
 
     #[test]
+    fn a_table_of_coefficients_takes_no_more_work_than_its_text() {
+        use Step::*;
+        if !opengams_native::precise::available() {
+            return;
+        }
+        // A row of an input-output table, and one with a lost coefficient.
+        for (lost, same) in [(false, Some(true)), (true, Some(false))] {
+            let mut ops = vec![Column(0)];
+            for i in 1..300 {
+                ops.extend([Number(1. / f64::from(i)), Column(i as usize)]);
+                ops.extend([Binary(Op::Mul), Binary(Op::Sub)]);
+            }
+            if lost {
+                // (1e16 + 1 - 1e16)*x(1) with the 1 rounded away.
+                ops.extend([Number(1e16), Number(1.), Binary(Op::Add)]);
+                ops.extend([Number(1e16), Binary(Op::Sub), Column(1)]);
+                ops.extend([Binary(Op::Mul), Binary(Op::Sub)]);
+            }
+            let (mut p, _) = single_row(vec![Column(0)], 1.);
+            let (affine, folded) = crate::algebra::fold(&ops, 1).unwrap();
+            let row = &mut p.rows[0];
+            (row.expression, row.affine, row.folded) = (ops, affine, folded);
+            let column = |i| Variable {
+                name: format!("x{i}"),
+                key: vec![],
+                lo: 0.,
+                up: 1.,
+                initial: 0.,
+                integer: false,
+            };
+            p.cols = (0..300).map(column).collect();
+            let mut graph = crate::nonlinear::compile(300, &p.rows, 1).unwrap();
+            let tolerances = [1e-6];
+            let claim = Claim::Minimum(&tolerances);
+            // Without what is allowed for products.
+            let work = work_limit(&p.rows, 60.) - LIMIT;
+            assert_eq!(compare(&p, &mut graph, &[0.5; 300], claim, work), same);
+        }
+    }
+
+    #[test]
+    fn the_work_grows_with_the_text_but_not_beyond_the_time() {
+        // As many steps as in a complete table of 500 sectors.
+        let (mut p, _) = single_row(vec![Step::Column(0)], 1.);
+        p.rows[0].expression = vec![Step::Column(0); LIMIT / 2];
+        p.rows[0].folded = Vec::new();
+        let row = p.rows[0].clone();
+        p.rows.extend([row.clone(), row]);
+        assert_eq!(work_limit(&p.rows, 60.), LIMIT + LINEAR * 3 * (LIMIT / 2));
+        assert_eq!(work_limit(&p.rows, 1.), LIMIT + SPEED as usize);
+        for seconds in [0., -1., f64::NAN] {
+            assert_eq!(work_limit(&p.rows, seconds), LIMIT);
+        }
+    }
+
+    #[test]
     fn sums_with_many_unrelated_denominators_stay_bounded() {
         if !opengams_native::precise::available() {
             return;
@@ -1149,6 +1327,7 @@ mod tests {
             lost: 1e-9,
             rounded: 1e-6,
             local: true,
+            constant: true,
         };
         assert_eq!(
             Atoms::default().agrees(&q, &Poly::default(), &p, &[0.], limits, &mut 10),

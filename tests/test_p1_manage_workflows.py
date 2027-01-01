@@ -18,6 +18,7 @@ from pathlib import Path
 from statistics import NormalDist, fmean, median
 from unittest import mock
 
+from opengams import _backend
 from opengams.errors import EvaluationError, LexError, NotSupportedError, OpenGAMSError, ParseError
 from opengams.gdx.binary import GdxFile, write_gdx
 from opengams.gdx.connect import parse_yaml, run_block
@@ -33,6 +34,8 @@ from opengams.lang.runtime import GAMSRuntime
 from opengams.solvers.ipopt import IPOPTSolver
 from opengams.solvers.registry import SolverRegistry
 from opengams.studio.server import handle_run_request
+
+RUST = _backend.select()[1] is not None  # the engine of run_gams and GAMSRuntime here
 
 
 def has(*modules):
@@ -978,8 +981,16 @@ endEmbeddedCode sum1 last again
             for export in (lambda ctx: [r["level"] for r in context_to_ogdx_dict(ctx)["equations"]["e"]["records"]],
                            lambda ctx: [float(line.split(",")[1]) for line in export_symbol_csv(ctx, "e").split()[1:]]):
                 ctx = self.gams("Set i / a, b /; Variable x(i); Equation e(i); e(i).. x(i) =g= 0;\ne.l(i) = 9;\n")
-                self.assertTrue(ctx.eqs["e"].level.blanket)
+                self.assertEqual(ctx.eqs["e"].level.blanket, not RUST)
                 self.assertEqual(export(ctx), [9.0, 9.0])
+
+    def test_later_blocks_see_the_changed_environment(self):
+        block = "embeddedCode Python:\nimport os\n{}\nendEmbeddedCode {}\n"
+        ctx = self.gams("$setEnv OG_PROBE before\nSet i / a /; Parameter v(i), w(i);\n"
+                        + block.format("gams.set('v', [('a', len(os.environ['OG_PROBE']))])\nos.environ['OG_PROBE'] = 'x'", "v")
+                        + block.format("gams.set('w', [('a', len(os.environ['OG_PROBE']))])", "w"), allow_exec=True)
+        self.assertEqual((self.values(ctx, "v"), self.values(ctx, "w")), ({("a",): 6.0}, {("a",): 1.0}))
+        self.assertNotIn("OG_PROBE", os.environ)
 
     def test_environment_changes_only_if_the_block_succeeds(self):
         for output, message in (("gams.set('v', [('b', 1.0)], domCheck='checked')", "Domain violation"), ("pass", "never stored it"),
@@ -990,16 +1001,18 @@ endEmbeddedCode sum1 last again
             pre = Preprocessor(str(self.dir), allow_exec=True, env=before)
             runtime = GAMSRuntime(base_dir=str(self.dir), allow_exec=True)
             set_env = "$setEnv OG_PROBE before\n$setEnv OG_OLD x\n"
+            # The Rust engine shows its environment only to later blocks, see test_later_blocks_see_the_changed_environment
             for run, env in ((lambda: pre.run(f"{head}$onEmbeddedCode Python:\n{code}$offEmbeddedCode v\n"), lambda: pre.env),
                              (lambda: runtime.run_source(f"{set_env}{head}embeddedCode Python:\n{code}endEmbeddedCode v\n"),
-                              lambda: runtime._env)):
+                              None if RUST else lambda: runtime._env)):
                 with self.subTest(output=output):
                     if message:
                         with self.assertRaisesRegex(OpenGAMSError, message):
                             run()
                     else:
                         run()
-                    self.assertEqual({name: env().get(name) for name in before}, before if message else after)
+                    if env:
+                        self.assertEqual({name: env().get(name) for name in before}, before if message else after)
 
     def test_dry_run_knows_what_is_unknown(self):
         pre = preprocess_gams(

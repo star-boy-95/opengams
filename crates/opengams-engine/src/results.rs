@@ -1,12 +1,18 @@
 //! Model result attributes and output records. Check-only runs leave all
 //! solution fields untouched while recording the generated model.
+mod bounds;
 mod point;
-mod report;
+#[cfg(feature = "native")]
+mod reasons;
+pub(crate) mod report;
+#[cfg(feature = "native")]
+mod unmet;
+mod written;
 use crate::arithmetic::{NA, number};
 use crate::ast::*;
 use crate::error::{Diagnostic, Result};
 use crate::fields::{LEVEL, LOWER, MARGINAL, UPPER};
-use crate::generate::Problem;
+use crate::generate::{Problem, Row};
 use crate::runtime::Runtime;
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
@@ -23,9 +29,23 @@ pub struct Solution {
     pub solver: String,
     /// Additional diagnostics for host-facing solve reports.
     pub message: String,
+    /// Why another solver than the requested one ran.
+    pub notice: String,
+    /// Iterations and model status of an additional attempt.
+    pub retry: Option<(i32, u8)>,
+    /// A local optimum with directions of no clear curvature.
+    pub degenerate: bool,
+    /// The search ended at its limit on nodes, not at the time limit.
+    pub node_limit: bool,
+    /// The descent check ruled this point out.
+    pub rejected: bool,
+    /// The number of the caller's answer.
+    pub asked: Option<u64>,
     /// Diagnostics at the final stationarity check, before small prices
     /// are rounded to zero for the modeling language.
     pub local_check: Option<LocalCheck>,
+    /// Why nothing says that a local optimum is not a saddle point.
+    pub unchecked: Option<&'static str>,
     pub model_status: u8,
     pub solve_status: u8,
     pub objective: Option<f64>,
@@ -37,9 +57,24 @@ pub struct Solution {
     pub duals: Vec<f64>,
     pub iterations: i32,
     pub nodes: i64,
+    /// The levels miss the equations by their own rounding, and only a
+    /// solution with more digits beside them confirms them.
+    pub refined: bool,
 }
 
 impl Solution {
+    pub fn optimal(&self) -> bool {
+        matches!(self.model_status, 1 | 2 | 16)
+    }
+
+    /// A local optimum of which nobody knows whether it is a saddle point.
+    pub(crate) fn caution(&self) -> String {
+        let why = self.unchecked.filter(|_| self.model_status == 2);
+        why.map_or_else(String::new, |why| {
+            format!(". It may be a saddle point: that check was not finished ({why})")
+        })
+    }
+
     pub fn checked_model() -> Self {
         Self {
             solver: "check-only".into(),
@@ -86,6 +121,18 @@ impl Solution {
         Some((count, total, worst))
     }
 
+    /// The rows that do not hold as they are written, because their column
+    /// is at a bound.
+    pub(crate) fn redefined<'a>(
+        &'a self,
+        kind: &str,
+        p: &'a Problem,
+    ) -> impl Iterator<Item = &'a Row> {
+        let counts = kind == "mcp" && self.optimal();
+        let rows = p.rows.iter().filter(move |_| counts);
+        rows.filter(|r| r.redefined(&self.reduced))
+    }
+
     fn attrs(&self, s: &Solve, p: &Problem, iteration: f64) -> BTreeMap<String, f64> {
         let models = "lp mip rmip nlp mcp mpec rmpec cns dnlp rminlp minlp qcp miqcp rmiqcp emp";
         let proc = models
@@ -109,20 +156,7 @@ impl Solution {
             0.0
         };
         let optimal = matches!(self.model_status, 1 | 2 | 16);
-        let mut redefined = 0;
-        if s.kind == "mcp" && optimal {
-            for r in &p.rows {
-                if let Some(&v) = r.pair.and_then(|j| self.reduced.get(j)) {
-                    let gap = match r.sense {
-                        "e" => v.abs(),
-                        "g" => -v,
-                        "l" => v,
-                        _ => 0.,
-                    };
-                    redefined += usize::from(gap > 1e-6);
-                }
-            }
-        }
+        let redefined = self.redefined(&s.kind, p).count();
         let (count, total, worst) = {
             #[cfg(feature = "native")]
             if s.kind == "mcp" && !optimal && !self.primal.is_empty() {
@@ -234,7 +268,7 @@ impl Solution {
         out
     }
 
-    fn record(&self, s: &Solve, p: &Problem, labels: &Labels) -> Value {
+    pub(crate) fn record(&self, s: &Solve, p: &Problem, labels: &Labels) -> Value {
         let values = |x: &[f64]| x.iter().copied().map(number).collect::<Vec<_>>();
         let columns = p
             .cols
@@ -246,10 +280,25 @@ impl Solution {
             .iter()
             .map(|r| json!([r.name, labels.key(&r.key)]))
             .collect::<Vec<_>>();
-        json!({"model":s.name,"line":s.line,"type":s.kind,"solver":self.solver,"solve_status":self.solve_status,"model_status":self.model_status,
+        let mut out = json!({"model":s.name,"line":s.line,"type":s.kind,"solver":self.solver,"solve_status":self.solve_status,"model_status":self.model_status,
             "objective":self.objective.map(number),"best_bound":self.bound.map(number),"mip_gap":self.gap.map(number),
             "columns":columns,"rows":rows,"primal":values(&self.primal),"reduced_costs":values(&self.reduced),
-            "equation_levels":values(&self.levels),"duals":values(&self.duals)})
+            "equation_levels":values(&self.levels),"duals":values(&self.duals)});
+        for (name, holds) in [("degenerate", self.degenerate), ("rejected", self.rejected)] {
+            if holds {
+                out[name] = json!(true);
+            }
+        }
+        let rows = p.rows.iter().enumerate();
+        let open = |r: &Row| s.kind == "mcp" && self.optimal() && r.redefined(&self.reduced);
+        let redefined: Vec<_> = rows.filter(|(_, r)| open(r)).map(|(i, _)| i).collect();
+        if !redefined.is_empty() {
+            out["redefined"] = json!(redefined);
+        }
+        if let Some(n) = self.asked {
+            out["asked"] = json!(n);
+        }
+        out
     }
 }
 impl Solution {
@@ -292,12 +341,42 @@ impl Runtime<'_> {
                 .copied()
                 .filter(|pair| pair.iter().all(|x| x.is_finite() && *x >= 0.))
                 .ok_or_else(|| Diagnostic::gap(line, "missing or invalid solve clock reading"))
-        } else if self.options.check_only {
+        } else if self.check_only {
             Ok([observed[0], 0.])
         } else {
             Ok(observed)
         }
     }
+    fn solve_record(&self, s: &Solve, p: &Problem, result: &Solution, elapsed: f64) -> Value {
+        use crate::Output;
+        let output = match self.options.output {
+            Output::Detailed if !self.options.keep_solves => Output::Summary,
+            other => other,
+        };
+        match output {
+            Output::Full => result.record(s, p, &self.labels),
+            Output::Summary => {
+                let mut report = result.report(s, p, &self.labels, elapsed);
+                result.finish(&mut report);
+                let link = p.options.get("solvelink").copied().unwrap_or(2.);
+                if [3., 4., 6., 7.].contains(&link) {
+                    report["background"] = json!(true);
+                }
+                report
+            }
+            Output::Detailed | Output::Replay => {
+                let mut record = result.record(s, p, &self.labels);
+                record["report"] = result.report(s, p, &self.labels, elapsed);
+                if self.options.output == Output::Detailed {
+                    result.finish(&mut record["report"]);
+                    record["problem"] = report::problem(self, s, p);
+                    record["nodes"] = json!(result.nodes);
+                }
+                record
+            }
+        }
+    }
+
     pub fn accept(
         &mut self,
         s: &Solve,
@@ -307,9 +386,46 @@ impl Runtime<'_> {
         record: bool,
         sequence: f64,
     ) -> Result<()> {
+        #[cfg(feature = "native")]
+        let explained = self.explained(&s.kind, p, result);
+        #[cfg(feature = "native")]
+        let result = explained.as_ref().unwrap_or(result);
+        let inside = bounds::fixed(p, result);
+        let result = inside.as_ref().unwrap_or(result);
+        #[cfg(feature = "native")]
+        let checked = self.checked(&s.kind, p, result);
+        #[cfg(feature = "native")]
+        let result = checked.as_ref().unwrap_or(result);
+        if record && !result.notice.is_empty() {
+            self.log.warn(&result.notice);
+        }
+        #[cfg(feature = "native")]
+        if record
+            && s.kind == "mcp"
+            && let Some(note) = self.missed(p, result)
+        {
+            self.notice(format!("{}: {note}", s.name));
+        }
         let times = self.solve_times(self.loads, observed, s.line)?;
         self.loads += 1;
-        if !self.options.check_only {
+        let model = |rt: &mut Self| -> Result<()> {
+            let m = rt
+                .models
+                .list
+                .get_mut(&s.name)
+                .ok_or_else(|| Diagnostic::gap(s.line, "unknown result model"))?;
+            m.results = result.attributes(s, p, m, times);
+            Ok(())
+        };
+        let record = if record && self.options.callbacks.record {
+            // As in the reference, the levels are still those of before.
+            model(self)?;
+            self.tell_solve(s.line, self.solve_record(s, p, result, times[1]))?;
+            false
+        } else {
+            record
+        };
+        if !self.check_only {
             for (j, col) in p.cols.iter().enumerate() {
                 let v = self
                     .vars
@@ -318,11 +434,14 @@ impl Runtime<'_> {
                 for (field, values) in [(LEVEL, &result.primal), (MARGINAL, &result.reduced)] {
                     if let Some(&x) = values.get(j) {
                         v.keep(field, col.key.clone(), x + 0.0);
+                    } else if field == LEVEL {
+                        v.reset_level(&col.key, col.lo, col.up);
                     } else {
                         v.reset(field, &col.key);
                     }
                 }
             }
+            self.set_held(p);
             for (i, row) in p.rows.iter().enumerate() {
                 let e = self
                     .eqs
@@ -337,39 +456,57 @@ impl Runtime<'_> {
                     }
                 }
                 let (lo, up) = row.bounds();
+                e.solve(&row.key);
                 e.keep(LOWER, row.key.clone(), lo - row.level_shift);
                 e.keep(UPPER, row.key.clone(), up - row.level_shift);
             }
         }
-        let m = self
-            .models
-            .list
-            .get_mut(&s.name)
-            .ok_or_else(|| Diagnostic::gap(s.line, "unknown result model"))?;
-        m.results = result.attributes(s, p, m, times);
+        model(self)?;
         if !record {
             return self.save_point(s, p, sequence);
         }
         let elapsed = times[1];
+        let record = self.solve_record(s, p, result, elapsed);
         if self.options.listing {
-            self.list_solve(s, p, result, elapsed);
+            let report = record.get("report").unwrap_or(&record);
+            let (solver, message) = if self.options.reports() {
+                let text = |name: &str| report[name].as_str().unwrap_or_default().to_owned();
+                (text("solver_name"), text("message"))
+            } else {
+                (
+                    result.solver.clone(),
+                    crate::listing::solve::message(result),
+                )
+            };
+            self.list_solve(s, p, result, elapsed, &solver, &message);
         }
-        use crate::Output;
-        let record = match self.options.output {
-            Output::Full => result.record(s, p, &self.labels),
-            Output::Summary => result.report(s, p, &self.labels, elapsed),
-            Output::Detailed | Output::Replay => {
-                let mut record = result.record(s, p, &self.labels);
-                if self.options.output == Output::Detailed {
-                    record["problem"] = report::problem(self, s, p);
-                    record["nodes"] = json!(result.nodes);
-                }
-                record["report"] = result.report(s, p, &self.labels, elapsed);
-                record
-            }
-        };
-        self.solves.push(record);
+        self.keep_solve(record);
         self.save_point(s, p, sequence)
+    }
+
+    /// A program can solve thousands of models, so only what the caller
+    /// wants may stay here.
+    fn keep_solve(&mut self, record: Value) {
+        self.solved += 1;
+        if !self.options.keep_solves {
+            self.solves.clear(); // the next solve may still look at the last one
+        } else if self.options.output == crate::Output::Detailed
+            && let Some(recorder) = &self.options.recorder
+            && recorder.solved(&record)
+        {
+            self.taken.extend(record["line"].as_u64());
+            return;
+        }
+        self.solves.push(record);
+    }
+
+    pub(crate) fn kept_solves(&mut self) -> Vec<Value> {
+        let kept = std::mem::take(&mut self.solves);
+        if self.options.keep_solves {
+            kept
+        } else {
+            Vec::new()
+        }
     }
 }
 

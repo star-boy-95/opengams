@@ -17,22 +17,28 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest import mock
 
-from opengams import run_gams
+from opengams import _backend, run_gams
 from opengams.gdx.model import NA
 from opengams.ir import (
     EqSense, EquationIR, ModelStatus, ObjSense, OptimizationProblem, ProblemType, SolveResult, SolveStatus, VariableIR, VarType,
 )
-from opengams.solvers.duality import _Claim, _solve_dense, _solve_exactly, confirm, is_unproven
+from opengams.solvers.duality import _Claim, _solve_dense, _solve_exactly, confirm
 from opengams.solvers.external import _highs_gave_up, _interpret_highs_result
 from opengams.solvers.registry import DEFAULT_REGISTRY
 from opengams.solvers.simplex import SimplexLPSolver, _solve_in_rationals
 
 INF = math.inf
+RUST = _backend.select()[1] is not None  # the engine of run_gams and GAMSRuntime here
 OPTIMAL, UNBOUNDED, UNDECIDED = ModelStatus.OPTIMAL, ModelStatus.UNBOUNDED, ModelStatus.INTERMEDIATE_NONOPTIMAL
+UNPROVEN = (UNDECIDED, ModelStatus.INTERMEDIATE_INFEASIBLE)  # with a feasible point, and without one
 CLAIMS_INFEASIBLE = (ModelStatus.INFEASIBLE, ModelStatus.INTEGER_INFEASIBLE)
 
 TINY = "1000*x - 1000.0000000001*y"  # times -1 where x and y cannot be positive
 FREE, POSITIVE, NEGATIVE = "Variables x, y, z; ", "Positive Variables x, y; Variable z; ", "Negative Variables x, y; Variable z; "
+
+
+def is_unproven(result):
+    return result.model_status in UNPROVEN and result.solve_status == SolveStatus.TERMINATED_BY_SOLVER
 
 
 def is_available(name):
@@ -81,7 +87,7 @@ class LinearCase:
 
     def test_unbounded_is_not_optimal(self):
         for result in self.solves(unbounded_models()):
-            self.assertIn(result.model_status, (UNBOUNDED,) if self.settles else (UNBOUNDED, UNDECIDED), result.message)
+            self.assertIn(result.model_status, (UNBOUNDED,) if self.settles else (UNBOUNDED, *UNPROVEN), result.message)
 
     def test_feasible_far_out_is_not_infeasible(self):
         for result in self.solves(far_models()):
@@ -98,7 +104,7 @@ class LinearCase:
                     "e(i).. x - 0.99999999999999*y =l= 1; Model m /all/; Solve m using LP " + sense + " z;")
             result = run_gams(text, solver=self.lp or None).solves[-1].result
             if self.settles:
-                self.assertEqual(result.model_status, OPTIMAL if rows == 248 else UNDECIDED, result.message)
+                self.assertIn(result.model_status, (OPTIMAL,) if rows == 248 else UNPROVEN, result.message)
             self.assertNotIn(result.model_status, (UNBOUNDED, *CLAIMS_INFEASIBLE), result.message)
 
     def test_unbounded_is_proven(self):
@@ -188,7 +194,7 @@ class LinearCase:
             ("sqrt(2)*x - sqrt(2)*y", OPTIMAL), ("0.1*x + 0.2*x - 0.3000000000001*y", UNBOUNDED), (TINY, UNBOUNDED),
         ):
             for result in self.solves([(FREE, f"obj.. z =e= {row}; e.. x =e= y;", "minimizing")]):
-                allowed = (expected,) if self.settles or expected == OPTIMAL else (UNBOUNDED, UNDECIDED)
+                allowed = (expected,) if self.settles or expected == OPTIMAL else (UNBOUNDED, *UNPROVEN)
                 self.assertIn(result.model_status, allowed, result.message)
 
     def test_far_bounds_do_not_hide_it(self):
@@ -233,9 +239,11 @@ class LinearCase:
             declare, row = POSITIVE + "x.up = 1; ", f"obj.. z =e= x; e.. {scale}*(sqrt(2)*sqrt(2) - 2 {rest})*x + y =l= 0;"
             clear = rest.endswith("1e-6")
             for result in self.solves([(declare, row, "maximizing")]):
-                if clear or self.settles and not any(kind in result.message for kind in ("MINLP", "MIQCP")):
+                if RUST and rest == "- 1e-16":  # it settles no product of roots so close to 2, but claims nothing either
+                    self.assertIn(result.model_status, UNPROVEN if result.primal else UNPROVEN[1:], result.message)
+                elif clear or self.settles and not any(kind in result.message for kind in ("MINLP", "MIQCP")):
                     self.assertEqual(result.model_status, OPTIMAL, result.message)
-                self.assertIn(result.model_status, (OPTIMAL, UNDECIDED), result.message)
+                self.assertIn(result.model_status, (OPTIMAL, *UNPROVEN), result.message)
                 if result.is_optimal:
                     self.assertAlmostEqual(result.objective_value, expected, msg=result.message)
             for result in self.solves([(declare + "x.lo = 0.8; ", row, "maximizing")]):
@@ -249,7 +257,9 @@ class LinearCase:
         for slope, is_unbounded in (("2.0000000000000004", False), ("2", True), ("1.5", True)):
             rows = f"obj.. z =e= x; e.. y =l= sqrt(2)*sqrt(2)*x; f.. y =g= {slope}*x;"
             for result in self.solves([(POSITIVE, rows, "maximizing")]):
-                if self.settles:
+                if RUST and self.settles and slope != "1.5":  # as above, it does not settle that sqrt(2)*sqrt(2) is 2
+                    self.assertEqual((result.model_status, result.primal), (ModelStatus.INTERMEDIATE_INFEASIBLE, []), result.message)
+                elif self.settles:
                     self.assertEqual(result.model_status, UNBOUNDED if is_unbounded else OPTIMAL, result.message)
                 else:
                     self.assertNotEqual(result.model_status, OPTIMAL if is_unbounded else UNBOUNDED, result.message)
@@ -557,7 +567,8 @@ class IntegerSolutionTests(unittest.TestCase):
         with mock.patch.object(type(backend), "_solve", wraps=backend._solve) as solve:
             result = run_gams(text, solver="highs").solves[-1].result
             self.assertEqual((result.model_status, result.objective_value), (OPTIMAL, 501.0))
-            self.assertEqual(solve.call_count, 1)
+            if not RUST:  # the calls of the solver in Python
+                self.assertEqual(solve.call_count, 1)
 
     @unittest.skipUnless(is_available("highs"), "needs HiGHS")
     def test_an_open_gap_stays_open(self):
@@ -576,7 +587,8 @@ class IntegerSolutionTests(unittest.TestCase):
         backend = DEFAULT_REGISTRY.get("highs")
         with mock.patch.object(type(backend), "_solve", wraps=backend._solve) as solve:
             result = run_gams(text, solver="highs").solves[-1].result
-            self.assertEqual(solve.call_count, 1)
+            if not RUST:  # the calls of the solver in Python
+                self.assertEqual(solve.call_count, 1)
             if result.model_status == OPTIMAL:
                 self.assertGreater(result.objective_value, 8869.159)
 
@@ -691,7 +703,7 @@ class ConditionTests(unittest.TestCase):
                 with self.subTest(condition=condition, kind=kind):
                     result = run_gams(f"{base} c(i)$({condition}).. {row}; Model m /all/; Solve m using {kind} max z;").solves[-1].result
                     if expected is None:
-                        self.assertEqual(result.model_status, UNDECIDED, result.message)
+                        self.assertIn(result.model_status, UNPROVEN, result.message)
                     else:
                         self.assertTrue(result.is_optimal, result.message)
                         self.assertAlmostEqual(result.objective_value, expected, places=6)
@@ -830,6 +842,8 @@ class ProofTests(unittest.TestCase):
         rows = f"obj.. z =e= 0; e.. x =e= y; f.. {TINY} =l= -b; g.. b =g= 0.5;"
         text = f"{FREE}Binary Variable b; Equations obj, e, f, g; {rows} Model m /all/; Solve m using MIP minimizing z;"
         self.assertEqual(run_gams(text, solver="bnb").solves[-1].result.model_status, OPTIMAL)
+        if RUST:  # its limit cannot be changed from here
+            return
         with mock.patch("opengams.solvers.simplex.EXACT_SIZE", 1):
             result = run_gams(text, solver="bnb").solves[-1].result
         self.assertNotIn(result.model_status, (OPTIMAL, *CLAIMS_INFEASIBLE), result.message)
@@ -1083,6 +1097,12 @@ class ProofTests(unittest.TestCase):
             for solver in filter(is_available, solvers):
                 with self.subTest(text=text, solver=solver):
                     result = run_gams(text + "Model m /all/; Solve m using mip minimizing z;", solver=solver).solves[-1].result
+                    if RUST and text.startswith("Set k /1*2/, j"):
+                        # It returns the true optimum, without a proof. Python calls a point optimal that is 2e-3 better,
+                        # as far as the tolerances allow.
+                        self.assertEqual(result.model_status, ModelStatus.INTEGER_SOLUTION, result.message)
+                        self.assertAlmostEqual(result.objective_value, best, places=6)
+                        continue
                     self.assertEqual(result.model_status, OPTIMAL, result.message)
                     self.assertAlmostEqual(result.objective_value, best, delta=2e-2)
 

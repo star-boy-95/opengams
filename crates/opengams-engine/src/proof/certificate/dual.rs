@@ -1,11 +1,11 @@
 //! Correct candidate prices on the original decimal rows. Rounding
 //! thresholds only select a basis for exact elimination. A finite bound
 //! always comes from valid signed multipliers over the entire box.
-use super::{Certificate, Cut, Exact, Line, Q, Range, eliminate, enclosed, rational, small};
+use super::{Certificate, Cut, Exact, Line, Q, Range, eliminate, enclosed, late, rational, small};
+use crate::clock::Instant;
 use num_traits::{Signed, ToPrimitive, Zero};
 use std::cmp::Reverse;
 use std::collections::{BTreeMap, BTreeSet};
-use std::time::Instant;
 
 impl Cut {
     pub(super) fn accepts(&self, weight: &Q) -> bool {
@@ -106,6 +106,7 @@ impl<'a> System<'a> {
         mut level: BTreeSet<usize>,
         all_rows: bool,
         start: Instant,
+        until: Option<Instant>,
     ) -> Option<(Line, Exact)> {
         let mut usable: Vec<_> = self
             .rows
@@ -119,7 +120,7 @@ impl<'a> System<'a> {
             .map(|(i, _)| i)
             .collect();
         for _ in 0..20 {
-            if start.elapsed().as_secs() >= 20 {
+            if start.elapsed().as_secs() >= 20 || late(until) {
                 return None;
             }
             let form = self.cost(&y)?;
@@ -161,7 +162,7 @@ impl<'a> System<'a> {
                 }
             }
             let mut discard = BTreeSet::new();
-            for (k, step) in eliminate(system.into_values().collect(), all_rows)? {
+            for (k, step) in eliminate(system.into_values().collect(), all_rows, until)? {
                 let i = *usable.get(k)?;
                 let weight = y.remove(&i).unwrap_or_default() + step;
                 if !small(&weight) {
@@ -203,6 +204,7 @@ impl<'a> System<'a> {
         sizes: &[f64],
         rounding: f64,
         start: Instant,
+        until: Option<Instant>,
     ) -> Option<(Line, Exact)> {
         let mut kept = y.clone();
         kept.retain(|&i, w| {
@@ -226,7 +228,7 @@ impl<'a> System<'a> {
                 .then_some(j)
             })
             .collect();
-        self.corrected(kept, level, false, start)
+        self.corrected(kept, level, false, start, until)
     }
 
     /// Try the two sparse bases before allowing any row to take
@@ -234,15 +236,16 @@ impl<'a> System<'a> {
     pub(super) fn candidates<'b>(
         &'b self,
         y: &'b Line,
+        until: Option<Instant>,
     ) -> impl Iterator<Item = (Line, Exact)> + 'b {
         let start = Instant::now();
         let sizes = self.sizes(y);
         [1e-8, 1e-11]
             .into_iter()
-            .filter_map(move |rounding| self.vertex(y, sizes.as_deref()?, rounding, start))
+            .filter_map(move |rounding| self.vertex(y, sizes.as_deref()?, rounding, start, until))
             .chain(
                 std::iter::once_with(move || {
-                    self.corrected(y.clone(), BTreeSet::new(), true, start)
+                    self.corrected(y.clone(), BTreeSet::new(), true, start, until)
                 })
                 .flatten(),
             )
@@ -259,20 +262,33 @@ impl Certificate {
         enclosed::Program::new(rows, bounds, self.sign.is_negative())
     }
 
-    fn enclosed(&self, duals: &[f64]) -> Option<Q> {
+    /// The first bound in floats that reaches the target, if any.
+    fn enclosed(&self, duals: &[f64], value: &Q, target: &Q) -> Option<Q> {
         let rows = self
             .rows
             .iter()
             .map(enclosed::Row::cut)
             .collect::<Option<_>>()?;
-        rational(self.program(rows)?.lower_bound(duals)?)
+        let program = self.program(rows)?;
+        // Far enough above the value to show when a point costs too little.
+        let cutoff = value + (&self.tolerance + &self.excess) * Q::from_integer(2.into());
+        let cutoff = super::super::outward_pair(&cutoff)?[0];
+        let reached = |bound| rational(bound).filter(|bound| bound >= target);
+        (program.bound_below(duals, cutoff).and_then(reached))
+            .or_else(|| program.lower_bound(duals).and_then(reached))
     }
 
-    pub(super) fn lower_bound(&self, point: &[Q], duals: &[f64]) -> Option<Q> {
+    pub(super) fn lower_bound(
+        &self,
+        point: &[Q],
+        duals: &[f64],
+        until: Option<Instant>,
+    ) -> Option<Q> {
         let system = System::new(self);
         let y = self.weights(duals)?;
         let form = system.cost(&y)?;
-        let target = &self.sign * point.first()? - &self.tolerance;
+        let value = &self.sign * point.first()?;
+        let target = &value - &self.tolerance;
         let mut best = minimum(&form, &self.bounds);
         if best.as_ref().is_some_and(|b| *b >= target) {
             return best;
@@ -280,12 +296,10 @@ impl Certificate {
         // The same correction in floats is much faster and does not suffer
         // from the growth of exact fractions. It leaves a rounding error,
         // so a gap of zero still needs the exact prices.
-        if let Some(bound) = self.enclosed(duals)
-            && bound >= target
-        {
+        if let Some(bound) = self.enclosed(duals, &value, &target) {
             return Some(bound);
         }
-        for (_, corrected) in system.candidates(&y) {
+        for (_, corrected) in system.candidates(&y, until) {
             best = best.max(minimum(&corrected, &self.bounds));
             if best.as_ref().is_some_and(|b| *b >= target) {
                 break;
@@ -344,7 +358,7 @@ mod tests {
         let y = [1., 1. / 3.];
         let raw = System::new(&cert).cost(&cert.weights(&y).unwrap()).unwrap();
         assert!(minimum(&raw, &cert.bounds).unwrap() < q(1));
-        assert_eq!(cert.lower_bound(&[q(1), q(1)], &y), Some(q(1)));
+        assert_eq!(cert.lower_bound(&[q(1), q(1)], &y, None), Some(q(1)));
     }
 
     #[test]
@@ -359,8 +373,8 @@ mod tests {
             ],
             vec![Range::default(); 2],
         );
-        assert_eq!(cert.lower_bound(&[q(3), q(3)], &[0.; 3]), Some(q(3)));
+        assert_eq!(cert.lower_bound(&[q(3), q(3)], &[0.; 3], None), Some(q(3)));
         cert.rows.pop();
-        assert_eq!(cert.lower_bound(&[q(3), q(3)], &[0., 1.]), None);
+        assert_eq!(cert.lower_bound(&[q(3), q(3)], &[0., 1.], None), None);
     }
 }

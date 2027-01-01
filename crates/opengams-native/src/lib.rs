@@ -2,6 +2,7 @@
 //! may dereference a raw pointer or invoke a foreign function.
 #![deny(unsafe_op_in_unsafe_fn)]
 pub mod clock;
+pub mod conic;
 pub mod dense;
 pub mod files;
 #[cfg(has_highs)]
@@ -10,8 +11,10 @@ mod highs;
 mod ipopt;
 #[cfg(any(unix, windows))]
 mod library;
+pub mod memory;
 pub mod nonlinear;
 pub mod precise;
+pub mod turn;
 pub mod vector_math;
 pub mod zlib;
 
@@ -182,6 +185,45 @@ impl Linear {
     }
 }
 
+/// A linear model that is solved again and again with other bounds.
+pub struct Session {
+    columns: usize,
+    #[cfg(has_highs)]
+    model: highs::Loaded,
+}
+
+impl Session {
+    pub fn new(p: &Linear, limits: &Limits) -> Result<Self> {
+        p.validate()?;
+        limits.validate()?;
+        #[cfg(has_highs)]
+        {
+            Ok(Self {
+                columns: p.cost.len(),
+                model: highs::Loaded::new(p, limits)?,
+            })
+        }
+        #[cfg(not(has_highs))]
+        Err("HiGHS is unavailable in this build")
+    }
+
+    /// As for Linear::solve, the candidate has not been verified.
+    pub fn solve(&mut self, lower: &[f64], upper: &[f64]) -> Result<Candidate> {
+        if lower.len() != self.columns || upper.len() != self.columns {
+            return Err("invalid LP dimensions");
+        }
+        let ordered =
+            |(&lo, &up): (&f64, &f64)| lo <= up && lo < f64::INFINITY && up > f64::NEG_INFINITY;
+        if !lower.iter().zip(upper).all(ordered) {
+            return Err("contradictory LP bounds");
+        }
+        #[cfg(has_highs)]
+        return self.model.solve(lower, upper);
+        #[cfg(not(has_highs))]
+        Err("HiGHS is unavailable in this build")
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -241,6 +283,97 @@ mod tests {
             };
             assert_eq!(l.validate().is_ok(), valid);
         }
+    }
+    /// HiGHS 1.16.1 as published ends the process with a memory error here.
+    #[cfg(has_highs_corrections)]
+    #[test]
+    fn large_entries_reach_the_lp_of_an_integer_model() {
+        let free = f64::INFINITY;
+        let p = Linear {
+            maximize: false,
+            cost: vec![1.0, 0.0, 0.0, 0.0],
+            lower: vec![-free, 0.0, -1.4285714285728571e17, 0.0],
+            upper: vec![free, 1.0, 2.5, 1.0],
+            integer: vec![0, 1, 0, 1],
+            row_lower: vec![0.0, 0.0058333333333333345],
+            row_upper: vec![0.0, 0.0058333333333333345],
+            starts: vec![0, 4, 6],
+            indices: vec![0, 1, 2, 3, 2, 3],
+            values: vec![
+                1.0,
+                -2.00001,
+                2.0,
+                -49.0 / 9.0,
+                0.0023333333333333335,
+                1e15 / 3.0,
+            ],
+        };
+        let limits = Limits {
+            relative_gap: Some(0.0),
+            absolute_gap: Some(0.0),
+            disable_presolve: true,
+            ..Limits::default()
+        };
+        let out = p.solve(&limits).unwrap();
+        assert_eq!(out.status, 7);
+        assert!((out.objective + 5.0).abs() < 1e-6, "{}", out.objective);
+    }
+    /// Scaling turns the row side into 2e20 here, which HiGHS 1.16.1 takes
+    /// for infinite. As published it ends with a memory error.
+    #[cfg(has_highs_corrections)]
+    #[test]
+    fn a_large_row_side_reaches_the_lp_of_an_integer_model() {
+        let p = Linear {
+            maximize: true,
+            cost: vec![0.0, 1.0, -1.0],
+            lower: vec![0.0; 3],
+            upper: vec![1.0, 10.0, 1.0],
+            integer: vec![1, 0, 1],
+            row_lower: vec![2e13],
+            row_upper: vec![f64::INFINITY],
+            starts: vec![0, 2],
+            indices: vec![0, 1],
+            values: vec![2e13, 1e-7],
+        };
+        let out = p.solve(&Limits::default()).unwrap();
+        assert_eq!(out.status, 7);
+        assert!((out.objective - 10.0).abs() < 1e-6, "{}", out.objective);
+    }
+    /// HiGHS 1.16.1 as published never ends here, whatever its time limit.
+    #[cfg(has_highs_corrections)]
+    #[test]
+    fn a_row_that_rounding_keeps_as_it_is_ends_its_presolve() {
+        let free = f64::INFINITY;
+        let p = Linear {
+            maximize: true,
+            cost: vec![-3e9, 7e-6, 12e-9, 7e3],
+            lower: vec![0.0; 4],
+            upper: vec![4.0, 1.0, 4.0, 2.0],
+            integer: vec![1; 4],
+            row_lower: vec![-free, -0.000004114],
+            row_upper: vec![-17999999999.999974, free],
+            starts: vec![0, 4, 8],
+            indices: vec![0, 1, 2, 3, 0, 1, 2, 3],
+            values: vec![-18e-9, 7e-6, 13e-6, -18e9, 8.0, -9e-3, -7e-9, -4e-6],
+        };
+        p.solve(&Limits::default()).unwrap();
+    }
+    #[cfg(has_highs)]
+    #[test]
+    fn a_session_solves_the_same_model_with_other_bounds() {
+        let mut session = Session::new(&lp(), &Limits::default()).unwrap();
+        for (lower, upper, status, z) in [
+            (0., 2., 7, Some(1.5)),
+            (0., 1., 7, Some(1.)),
+            (2., 3., 8, None),
+            (0., 2., 7, Some(1.5)),
+        ] {
+            let out = session.solve(&[lower], &[upper]).unwrap();
+            assert_eq!((out.status, z.map(|_| out.objective)), (status, z));
+        }
+        assert!(session.solve(&[1.], &[0.]).is_err());
+        assert!(session.solve(&[f64::NAN], &[0.]).is_err());
+        assert!(session.solve(&[], &[]).is_err());
     }
     #[cfg(has_highs)]
     #[test]

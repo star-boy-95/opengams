@@ -27,6 +27,7 @@ from opengams.ir import (
     SolveStatus,
     VariableIR,
     VarType,
+    check_complete,
     export_names,
 )
 from opengams.solvers.base import import_in_thread, interruptible
@@ -172,13 +173,21 @@ def _named(
     return columns, rows, objective, changed + changed_rows
 
 
+def _check_export(problem: OptimizationProblem, what: str) -> None:
+    check_complete(problem)
+    if problem.missed:
+        raise SolverError(
+            f"Cannot export to {what} format: {max(problem.missed)[1]} has only fixed variables and does not hold, and the file would not show that")
+    if not problem.is_linear:
+        raise SolverError(f"Cannot export nonlinear problem to {what} format")
+
+
 def export_cplex_lp(problem: OptimizationProblem, names: _Names = _full_names) -> str:
     """Export a linear/MIP OptimizationProblem to standard CPLEX .lp format.
 
     Names that the format does not allow are changed; a table at the top gives the real ones.
     """
-    if not problem.is_linear:
-        raise SolverError("Cannot export nonlinear problem to CPLEX LP format")
+    _check_export(problem, "CPLEX LP")
     if problem.objective_col < 0:
         raise SolverError(f"Cannot export {problem.problem_type.value.upper()} problem to CPLEX LP format")
 
@@ -252,8 +261,7 @@ def export_mps(problem: OptimizationProblem, names: _Names = _full_names) -> str
 
     Names that the format does not allow are changed; a table at the top gives the real ones.
     """
-    if not problem.is_linear:
-        raise SolverError("Cannot export nonlinear problem to MPS format")
+    _check_export(problem, "MPS")
     if problem.objective_col < 0:
         raise SolverError(f"Cannot export {problem.problem_type.value.upper()} problem to MPS format")
 

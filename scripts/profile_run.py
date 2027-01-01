@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import platform
 import sys
 import threading
@@ -120,6 +121,8 @@ class Profile:
         with ExitStack() as stack:
             # The wrappers add frames. Deep programs that run normally must also run here (a few deeper ones may, too).
             stack.callback(sys.setrecursionlimit, sys.getrecursionlimit())
+            # The phases are those of the Python engine.
+            stack.enter_context(patch.dict(os.environ, OPENGAMS_BACKEND="python"))
             sys.setrecursionlimit(sys.getrecursionlimit() + 100)
 
             def hook(obj, method, phase):
@@ -153,7 +156,7 @@ class Profile:
             hook(cli, "context_to_dict", "reporting")
             hook(cli, "save_ogdx", "gdx_io")
             stack.enter_context(patch.object(runner, "_execute_step", self.step(runner._execute_step)))
-            stack.enter_context(patch.object(rt, "run_program", self.program(rt.run_program)))
+            stack.enter_context(patch.object(rt, "_run_program", self.program(rt._run_program)))
             stack.enter_context(patch.object(rt, "_exec_solve", self.solve_statement(rt._exec_solve)))
             self.last_solve = None
             cpu_start = process_time()

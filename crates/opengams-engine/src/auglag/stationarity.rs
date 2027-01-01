@@ -17,11 +17,11 @@ pub(super) fn all_slopes<'a>(row: &'a Row, x: &[f64]) -> Option<Cow<'a, BTreeMap
     }
 }
 
-pub(super) type Sparse = Vec<(usize, f64)>;
+pub(crate) type Sparse = Vec<(usize, f64)>;
 
 /// Minimize ||r - A' y|| by conjugate gradients without forming A A'.
 /// The returned residual is used only after checking multiplier limits.
-pub(super) fn least_squares(
+pub(crate) fn least_squares(
     input: &[f64],
     rows: &[Sparse],
     clock: &Clock,
@@ -407,7 +407,7 @@ mod tests {
     #[test]
     fn least_squares_leaves_only_the_tangent() {
         let clock = Clock {
-            started: std::time::Instant::now(),
+            started: crate::clock::Instant::now(),
             seconds: 10.,
         };
         let (r, f) = least_squares(

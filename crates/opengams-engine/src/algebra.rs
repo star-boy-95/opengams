@@ -283,7 +283,13 @@ impl Form {
                 Linear(a.scaled(1.0 / b.constant))
             }
             (Linear(a), Linear(b)) if a.terms.is_empty() && b.terms.is_empty() => {
-                Self::number(arithmetic::binary(op, a.constant, b.constant, line)?)
+                let (a, b) = (a.constant, b.constant);
+                // As for a variable: a value fixed at a negative number has whole powers.
+                Self::number(if op == Op::Pow && a < 0. && b.fract() == 0. {
+                    arithmetic::call("power", &[a, b], line)?
+                } else {
+                    arithmetic::binary(op, a, b, line)?
+                })
             }
             (Linear(a), Linear(b))
                 if op == Op::Pow && b.terms.is_empty() && matches!(b.constant, 0.0 | 1.0) =>

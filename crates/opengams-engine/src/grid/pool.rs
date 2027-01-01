@@ -1,11 +1,13 @@
 //! The worker queue holds only generated Rust models. In particular a
 //! worker cannot consult the interpreter after the next statement runs.
 use super::{Answer, Task};
+use crate::clock::Instant;
 use crate::error::{Diagnostic, Result};
+use crate::guard;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, mpsc};
 use std::thread::{self, JoinHandle};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 pub(super) struct Work {
     pub id: u64,
@@ -55,7 +57,7 @@ impl Pool {
                     // even the first worker's solver diagnostic.
                     let mut first = Some(work);
                     loop {
-                        let mut job = if let Some(submission) = first.take() {
+                        let job = if let Some(submission) = first.take() {
                             submission
                         } else {
                             let Ok(queued) =
@@ -74,13 +76,17 @@ impl Pool {
                         let started = Instant::now();
                         let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                             let Task {
-                                ref s,
-                                ref mut p,
-                                ref constants,
-                                ref solver,
+                                s,
+                                p,
+                                constants,
+                                solver,
                                 ..
-                            } = job.task;
-                            solver.solve(s, p, constants)
+                            } = &job.task;
+                            let model = (p.clone(), constants.clone());
+                            guard::solve(solver, s, model.0, model.1).map_or_else(
+                                || Ok(guard::stopped(solver, p)),
+                                |(result, ..)| result,
+                            )
                         }))
                         .unwrap_or_else(|_| {
                             Err(Diagnostic::gap(

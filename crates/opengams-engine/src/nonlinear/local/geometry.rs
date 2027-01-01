@@ -3,12 +3,13 @@
 use super::{Candidate, DENSE, Diagnostic, Face, Primal, Problem, Result, System, TOL};
 use opengams_native::dense;
 
+#[derive(Clone)]
 pub(super) struct Mode {
     pub value: f64,
     pub vector: Vec<f64>,
 }
 
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub(super) struct Modes {
     pub positive: Vec<Mode>,
     pub flat: Vec<Vec<f64>>,
@@ -16,6 +17,11 @@ pub(super) struct Modes {
     pub negative: bool,
     /// Explicit probes from the sparse fallback are already fully formed.
     pub sampled: bool,
+    /// Residuals within the tolerance are worth something in the objective.
+    /// A gain of that size alone does not make the point a saddle.
+    pub lenient: bool,
+    /// The directions lead down at a tenth of their length.
+    pub lower: bool,
 }
 
 pub(super) fn dot(a: &[f64], b: &[f64]) -> f64 {
@@ -113,13 +119,18 @@ fn reduce(
 }
 
 impl System {
-    /// Second derivatives where the point can move. A pinned column has no
-    /// part in any direction, and x**1.8 has none at a lower bound of 0.
-    pub(super) fn hessian(&mut self, x: &[f64], weights: &[f64], face: &Face) -> Result<Vec<f64>> {
+    /// Second derivatives where the point can move. A column that is still
+    /// has no part in any direction, and x**1.8 has none at a bound of 0.
+    pub(super) fn hessian(
+        &mut self,
+        x: &[f64],
+        weights: &[f64],
+        still: &[bool],
+    ) -> Result<Vec<f64>> {
         let mut h = vec![0.; self.problem.hessian.len()];
         let defined = self.graph.hessian(x, weights, &mut h);
         for (v, &[i, j]) in h.iter_mut().zip(&self.problem.hessian) {
-            if face.pinned[i as usize] || face.pinned[j as usize] {
+            if still[i as usize] || still[j as usize] {
                 *v = 0.;
             }
         }
@@ -179,7 +190,7 @@ impl System {
                 }
             }
         };
-        let active = self.hessian(&c.primal, &weights, face)?;
+        let active = self.hessian(&c.primal, &weights, &face.pinned)?;
         insert(&self.problem.hessian, &active, true);
         weights.fill(0.);
         for (i, r) in p.rows.iter().filter(|r| r.sense != "n").enumerate() {
@@ -188,7 +199,7 @@ impl System {
             }
             self.time_left()?;
             weights[i] = c.multipliers[i];
-            let one = self.hessian(&c.primal, &weights, face)?;
+            let one = self.hessian(&c.primal, &weights, &face.pinned)?;
             insert(&self.problem.hessian, &one, false);
             weights[i] = 0.;
         }
@@ -261,7 +272,7 @@ impl System {
             .filter(|&j| !face.pinned[j])
             .collect::<Vec<_>>();
         if size > DENSE || x.len() > super::SMALL && face.active.iter().all(|&active| active) {
-            let h = self.hessian(x, &c.multipliers, face)?;
+            let h = self.hessian(x, &c.multipliers, &face.pinned)?;
             if let Some(modes) = reduce(&self.problem, &h, &at.jac, face, &mut free) {
                 return Ok(modes);
             }
@@ -347,7 +358,7 @@ impl System {
                     && (a - self.problem.lower[i]).min(self.problem.upper[i] - a) <= 1e-7
             })
         {
-            let h = self.hessian(x, &c.multipliers, face)?;
+            let h = self.hessian(x, &c.multipliers, &face.pinned)?;
             modes.negative = self.curvature(&h, &directions[0].vector) < -floor;
         }
         // Positive curvature at a single point can hide a nearby
@@ -358,7 +369,7 @@ impl System {
             self.clip(&mut y);
             // At a bound the curvature can be infinite, as of x**1.8 at 0.
             // Go back towards the point, where it is known to be finite.
-            let mut h = self.hessian(&y, &c.multipliers, face);
+            let mut h = self.hessian(&y, &c.multipliers, &face.pinned);
             for _ in 0..4 {
                 if h.is_ok() {
                     break;
@@ -366,7 +377,7 @@ impl System {
                 for (y, x) in y.iter_mut().zip(x) {
                     *y = (*y + x) / 2.;
                 }
-                h = self.hessian(&y, &c.multipliers, face);
+                h = self.hessian(&y, &c.multipliers, &face.pinned);
             }
             Some(h?)
         } else {

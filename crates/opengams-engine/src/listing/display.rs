@@ -8,7 +8,7 @@ use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
 
-#[derive(Clone, Copy, PartialEq)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 enum Item {
     Text,
     Scalar,
@@ -16,27 +16,18 @@ enum Item {
 }
 type Cell = (Key, String);
 
+/// The displays that are written already, and what the last one was.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct Shown {
+    pub(super) count: usize,
+    previous: Option<Item>,
+}
+
 fn page_width(rt: &Runtime<'_>) -> usize {
-    rt.options
-        .gams_args
-        .iter()
-        .flat_map(|args| args.iter())
-        .find_map(|(name, val)| {
-            if name.starts_with("--")
-                || !matches!(
-                    name.trim_start_matches('-').to_ascii_lowercase().as_str(),
-                    "pw" | "pagewidth"
-                )
-            {
-                return None;
-            }
-            val.trim()
-                .parse::<f64>()
-                .ok()
-                .filter(|n| (72. ..=32767.).contains(n))
-                .map(|n| n as usize)
-        })
-        .unwrap_or(32767)
+    crate::source::call::value(rt.options, "pw")
+        .and_then(|value| value.trim().parse::<f64>().ok())
+        .filter(|n| (72. ..=32767.).contains(n))
+        .map_or(32767, |n| n as usize)
 }
 fn label(rt: &Runtime<'_>, text: &str) -> String {
     let (symbol, attr) = text.split_once('.').unwrap_or((text, ""));
@@ -48,10 +39,13 @@ fn label(rt: &Runtime<'_>, text: &str) -> String {
     }
 }
 
-pub(super) fn append(rt: &Runtime<'_>, output: &mut String) {
+pub(super) fn append(rt: &Runtime<'_>, shown: &mut Shown, output: &mut String) {
     let width = page_width(rt);
-    let mut previous = None;
-    for rec in &rt.displays {
+    if shown.previous.is_none() && !rt.displays.is_empty() {
+        output.push_str("\nE x e c u t i o n\n\n\n");
+    }
+    let mut previous = shown.previous;
+    for rec in &rt.displays[shown.count..] {
         let data = &rec["data"];
         let name = rec["label"].as_str().unwrap_or_default();
         let kind = rec["kind"].as_str().unwrap_or_default();
@@ -62,7 +56,7 @@ pub(super) fn append(rt: &Runtime<'_>, output: &mut String) {
             format!("  {description}")
         };
         let digits = rec["decimals"].as_u64().unwrap_or(3).min(8) as usize;
-        let (now, shown) = if name.is_empty() && data.is_string() {
+        let (now, text) = if name.is_empty() && data.is_string() {
             (Item::Text, data.as_str().unwrap_or_default().into())
         } else if let Some(value) = read_number(data) {
             let text = number(value, digits, 11, &rt.program.acronyms);
@@ -95,8 +89,15 @@ pub(super) fn append(rt: &Runtime<'_>, output: &mut String) {
                 rec["line"].as_u64().unwrap_or_default()
             );
         }
-        output.push_str(&shown);
-        output.truncate(output.trim_end_matches([' ', '\t']).len());
+        output.push_str(&text);
+        output.truncate(
+            output
+                .trim_end_matches(|c: char| c != '\n' && c.is_whitespace())
+                .len(),
+        );
+        if !follow {
+            output.push_str(&rt.location(rec["line"].as_u64().unwrap_or_default() as usize));
+        }
         output.push('\n');
         if now == Item::Data {
             output.push('\n');
@@ -109,6 +110,10 @@ pub(super) fn append(rt: &Runtime<'_>, output: &mut String) {
         }
         previous = Some(now);
     }
+    *shown = Shown {
+        count: rt.displays.len(),
+        previous,
+    };
 }
 
 struct Table<'a> {
