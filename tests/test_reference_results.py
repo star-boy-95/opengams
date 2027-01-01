@@ -319,6 +319,51 @@ class DeclareAndLoad(unittest.TestCase):
             with self.subTest(args=args), self.assertRaises(OpenGAMSError):
                 run_gams(f"$declareAndLoad {args}\n", base_dir=self.root)
 
+    def test_self_domain_and_universe_alias(self):
+        import os
+        from pathlib import Path
+        from unittest.mock import patch
+
+        from opengams.errors import OpenGAMSError
+        from opengams.gdx.binary import write_gdx
+        from opengams.gdx.model import GdxSymbol
+
+        write_gdx(Path(self.root, "own.gdx"), [
+            GdxSymbol("u", "alias", 1, alias_of="*"),
+            GdxSymbol("v", "alias", 1, alias_of="u"),
+            GdxSymbol("p", "par", 2, domain=["i", "v"], records={("a", "b"): 3.0}),
+            GdxSymbol("i", "set", 1, domain=["i"], records={("a",): ""}),
+        ])
+        with patch.dict(os.environ, {"OPENGAMS_BACKEND": "python"}):
+            for head in ("", "set i;", "set i(*);", "set i(i);", "alias (*,u); set i(u);"):
+                with self.subTest(head=head):
+                    c = run_gams(
+                        f"{head}\n$declareAndLoad own.gdx\nscalar r; r = sum((i,v), p(i,v));\n",
+                        base_dir=self.root,
+                    )
+                    self.assertEqual(c.params["r"].values[()], 3.0)
+            # Preserving self-domain `Set i(i)` keeps domain checks 170/171 intact.
+            for head in ("", "set i;"):
+                for body in (
+                    "set j /j1/; parameter q(j); q('j1')$i('j1') = 1;",
+                    "set j /j1/; parameter q(j); q(j)$i(j) = 1;",
+                ):
+                    with self.subTest(head=head, body=body), self.assertRaises(OpenGAMSError):
+                        run_gams(f"{head}\n$declareAndLoad own.gdx\n{body}\n", base_dir=self.root)
+
+        write_gdx(Path(self.root, "cycle.gdx"), [
+            GdxSymbol("a", "set", 1, domain=["b"], records={("x",): ""}),
+            GdxSymbol("b", "set", 1, domain=["a"], records={("x",): ""}),
+        ])
+        write_gdx(Path(self.root, "self2d.gdx"), [
+            GdxSymbol("j", "set", 1, domain=["*"], records={("x",): ""}),
+            GdxSymbol("i", "set", 2, domain=["i", "j"], records={("x", "x"): ""}),
+        ])
+        with patch.dict(os.environ, {"OPENGAMS_BACKEND": "python"}):
+            for src in ("$declareAndLoad cycle.gdx\n", "set i;\n$declareAndLoad self2d.gdx\n"):
+                with self.subTest(src=src), self.assertRaises(OpenGAMSError):
+                    run_gams(src, base_dir=self.root)
+
 
 class LinearVerification(unittest.TestCase):
     def test_literal_terms_and_cancellation(self):

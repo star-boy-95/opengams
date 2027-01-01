@@ -126,27 +126,26 @@ impl Poly {
         Some(true)
     }
 
-    pub fn read(p: &Problem, r: &Row, bounds: &[(f64, f64)]) -> Result<(Self, Reading)> {
+    pub fn read(
+        p: &Problem,
+        r: &Row,
+        bounds: &[(f64, f64)],
+        cols: &[crate::generate::Column],
+    ) -> Result<(Self, Reading)> {
         let extreme = || {
             refused(format!(
                 "Clarabel cannot represent extreme quadratic scaling in equation {}",
                 r.name
             ))
         };
-        let none = |&(lo, up): &(f64, f64)| crate::generate::Column {
-            lo,
-            up,
-            ..crate::generate::Column::default()
-        };
-        let cols: Vec<_> = bounds.iter().map(none).collect();
         // A sum of numbers is exact only as written. The solver itself
         // needs some value for an irrational number.
-        let written = exact(r, &cols);
+        let written = exact(r, cols);
         let rounded = written.is_none();
         let form = written
             .or_else(|| {
                 let Some(a) = &r.affine else {
-                    return Form::with_numbers(&r.folded, &cols, &mut BUDGET.clone(), decimal);
+                    return Form::with_numbers(&r.folded, cols, &mut BUDGET.clone(), decimal);
                 };
                 let mut line = Line {
                     b: decimal(a.constant)?,

@@ -322,7 +322,7 @@ class SymbolScanner:
         return out
 
     def names(self) -> list[str]:
-        return [self.spelled[n] for n in self.kinds if self.kinds[self.resolve(n)] in ("set", "par", "var", "equ")]
+        return [self.spelled[n] for n in self.kinds if self.kinds.get(self.resolve(n)) in ("set", "par", "var", "equ")]
 
     # -- data statements ------------------------------------------------
 
@@ -611,18 +611,23 @@ class SymbolScanner:
     def _in_alias(self, token: str, low: str) -> None:
         if token in ("(", "[", "{", ")", "]", "}"):
             self._depth = 1 if token in "([{" else 0
-        if _IDENT.match(token):
+        if _IDENT.match(token) or (token == "*" and self._depth):
             if not self._depth:  # the next statement: the ";" may be missing
                 self._state = "start"
                 self._in_start(token, low)
                 return
             self._alias_names.append(low)
-            self.spelled.setdefault(low, token)
+            if token != "*":
+                self.spelled.setdefault(low, token)
         elif token in ";\n)]}" and self._alias_names:
-            known = [self.resolve(n) for n in self._alias_names if self.resolve(n) in self.kinds]
+            known = [
+                self.resolve(n)
+                for n in self._alias_names
+                if self.resolve(n) == "*" or self.resolve(n) in self.kinds
+            ]
             root = known[0] if known else self._alias_names[0]
             for name in self._alias_names:
-                if name != root:
+                if name != root and name != "*":
                     self._alias[name] = root
                     self.kinds.setdefault(name, "set")
             self._alias_names = []
