@@ -362,6 +362,18 @@ mod tests {
         if !native() {
             return;
         }
+        // IPOPT serves one solve at a time, so beside other tests most of the
+        // time here could be waiting. A process of its own has no others.
+        const ALONE: &str = "OPENGAMS_TEST_ALONE";
+        if std::env::var_os(ALONE).is_none() {
+            let name = std::thread::current().name().unwrap().to_owned();
+            let mut test = std::process::Command::new(std::env::current_exe().unwrap());
+            let run = test.args(["--exact", &name]).env(ALONE, "1").output();
+            let run = run.unwrap();
+            let said = String::from_utf8_lossy(&run.stdout);
+            assert!(run.status.success() && said.contains("1 passed"), "{said}");
+            return;
+        }
         // No stock has a price. The dense search follows each of them alone
         // and took 20 seconds for 100 years.
         for limit in ["", "s.up(t)=1e6;"] {
