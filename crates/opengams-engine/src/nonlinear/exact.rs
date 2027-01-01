@@ -1304,8 +1304,12 @@ fn in_own_units(p: &Problem, s: &Solve, c: &Candidate, asked: Asked, seconds: f6
     // The check may end at a neighbour that is better in the last digits.
     let moves = own.primal.iter().zip(&before).skip(1);
     let far = moves.map(|(a, b)| (a - b).abs()).fold(0f64, f64::max);
+    // A level of 0 does not show its unit. Where the objective is another one,
+    // so is the point, however little its columns moved.
+    let (new, old) = (own.primal[0], before[0]);
+    let other = (new - old).abs() > super::TOL * old.abs().max(1.);
     let flat = asked.strict && system.weak;
-    matches!(verdict, Ok((2, 1, _))) && !flat && far <= SAME && stated(p, s, &c.primal)
+    matches!(verdict, Ok((2, 1, _))) && !flat && !other && far <= SAME && stated(p, s, &c.primal)
 }
 
 /// The size of every row: its slopes times the levels.
@@ -2253,6 +2257,20 @@ mod tests {
         let odds = (3f64 / 7.).ln();
         assert!((x[at("a")] - odds).abs() < 1e-8, "{s}");
         assert!((x[at("b")] + 2. * odds).abs() < 1e-8, "{s}");
+    }
+
+    /// At x = -1e-9 the objective is -0.15. That is no neighbour of 0.
+    #[test]
+    fn a_better_point_in_tiny_units_is_another_point() {
+        let source = "Variables z,a,b,x,y; Equations o,e;
+            o.. z =e= 0.5*sqr(a/1e-9) + sqr(b/1e-9) - 0.04*(a/1e-9)*(b/1e-9) + 3*(y/1e-9);
+            e.. y =e= 1e-9*(0.05*power(x/1e-9,3) - 0.09*sqr(b/1e-9));
+            a.lo=-1e-9; a.up=2e-9; x.lo=-1e-9; y.up=2e-9; a.l=0; b.l=0; x.l=0;
+            Model m/all/; Solve m using nlp minimizing z;";
+        let Some(s) = solve(source) else { return };
+        if s["model_status"] == 2 {
+            assert!((levels(&s)[0] + 0.15).abs() < 1e-6, "{s}");
+        }
     }
 
     #[test]
