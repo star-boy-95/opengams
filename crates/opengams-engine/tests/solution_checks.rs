@@ -115,13 +115,35 @@ fn nlp_certification_counterexamples() {
         let ms = s["model_status"].as_i64().unwrap();
         assert!(!matches!(ms, 1 | 2), "asymptote+quartic ({solver}): {s}");
 
-        let s = run_nlp(&format!(
-            "variables x, z; x.l = 1e8; equation o;
-             o.. z =e= exp(-(x - 1e8)) + (x - 1e8) - (x - 1e8);
-             model m /all/; option nlp = {solver}; solve m using nlp min z;"
-        ));
-        let ms = s["model_status"].as_i64().unwrap();
-        assert!(!matches!(ms, 1 | 2), "asymptote+cancel ({solver}): {s}");
+        for off in [0, 30, 33, 40] {
+            let s = run_nlp(&format!(
+                "variables x, z; x.l = 1e8 + {off}; equation o;
+                 o.. z =e= exp(-(x - 1e8)) + (x - 1e8) - (x - 1e8);
+                 model m /all/; option nlp = {solver}; solve m using nlp min z;"
+            ));
+            let ms = s["model_status"].as_i64().unwrap();
+            assert!(
+                !matches!(ms, 1 | 2),
+                "asymptote+cancel 1e8+{off} ({solver}): {s}"
+            );
+        }
+    }
+
+    // 1b. Valid smooth minima at x* = 0 across 16 starts must confirm 2/1 with both solvers.
+    for (expr, want_z) in [("exp(x) - x", 1.0), ("exp(x) + exp(-x)", 2.0)] {
+        for solver in ["ipopt", "auglag"] {
+            for start in [
+                -50.0, -20.0, -10.0, -5.0, -1.0, -0.1, -1e-6, 0.0, 1e-6, 0.1, 1.0, 5.0, 10.0, 20.0,
+                50.0, 100.0,
+            ] {
+                let s = run_nlp(&format!(
+                    "variables x, z; x.l = {start}; equation o; o.. z =e= {expr};
+                     model m /all/; option nlp = {solver}; solve m using nlp min z;"
+                ));
+                assert_eq!(s["model_status"], 2, "{expr} start={start} ({solver}): {s}");
+                assert!((s["objective"].as_f64().unwrap() - want_z).abs() < 1e-6);
+            }
+        }
     }
 
     // 2. Smooth non-minimizer: min y - x + a^2*x + a*x^2 + x^3 s.t. y - x = 1, a = 2^-24.
