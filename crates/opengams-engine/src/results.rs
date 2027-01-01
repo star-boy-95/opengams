@@ -396,6 +396,10 @@ impl Runtime<'_> {
         let checked = self.checked(&s.kind, p, result);
         #[cfg(feature = "native")]
         let result = checked.as_ref().unwrap_or(result);
+        #[cfg(feature = "native")]
+        let certified = crate::nonlinear::certify::gate(p, s, result);
+        #[cfg(feature = "native")]
+        let result = certified.as_ref().unwrap_or(result);
         if record && !result.notice.is_empty() {
             self.log.warn(&result.notice);
         }

@@ -43,10 +43,102 @@ function listingFiles(text) {
     listingPreview:text.slice(0,32000), listingTruncated:text.length > 32000};
 }
 
-async function run({source, files, modules, seconds = 60, gdx = false, preview = false, listing = false, main = ''}, solver) {
+function extractParameters(result, limit = 200) {
+  const source = result.before?.params || result.state?.params;
+  if (!source || typeof source !== 'object') return {items: [], total: 0, truncated: false};
+  const items = [];
+  let total = 0;
+  for (const [name, info] of Object.entries(source)) {
+    const domain = Array.isArray(info?.domain) ? info.domain : [];
+    const records = Array.isArray(info?.records) ? info.records : [];
+    const description = typeof info?.description === 'string' ? info.description : '';
+    if (domain.length === 0) {
+      const value = records.length && typeof records[0]?.[1] === 'number' ? records[0][1] : null;
+      if (value != null && Number.isFinite(value)) {
+        total += 1;
+        if (items.length < limit) {
+          items.push({param: name, index: null, label: name, value, description});
+        }
+      }
+    } else if (domain.length === 1) {
+      for (const rec of records) {
+        const key = Array.isArray(rec?.[0]) ? rec[0][0] : null;
+        const value = rec?.[1];
+        if (key != null && typeof value === 'number' && Number.isFinite(value)) {
+          total += 1;
+          if (items.length < limit) {
+            items.push({param: name, index: String(key), label: `${name}('${key}')`, value, description});
+          }
+        }
+      }
+    }
+  }
+  return {items, total, truncated: total > items.length};
+}
+
+function checkOverrideWarnings(paramOverrides, state) {
+  if (!paramOverrides || !state?.params || state.symbols_omitted) return [];
+  const warnings = [];
+  for (const [rawParam, rawSpec] of Object.entries(paramOverrides)) {
+    const param = rawParam.toLowerCase();
+    const info = state.params[param];
+    if (!info || !Array.isArray(info.records)) continue;
+    const byKey = new Map();
+    for (const rec of info.records) {
+      if (!Array.isArray(rec) || !Array.isArray(rec[0])) continue;
+      const k = JSON.stringify(rec[0].map(part => String(part).toLowerCase()));
+      byKey.set(k, rec[1]);
+    }
+    const entries = [];
+    if (typeof rawSpec === 'number') {
+      entries.push({keys: [], requested: rawSpec, label: rawParam});
+    } else if (Array.isArray(rawSpec)) {
+      for (const pair of rawSpec) {
+        if (!Array.isArray(pair) || pair.length !== 2) continue;
+        const [k, v] = pair;
+        const keys = Array.isArray(k) ? k.map(String) : [String(k)];
+        entries.push({
+          keys,
+          requested: Number(v),
+          label: `${rawParam}(${keys.map(s => `'${s}'`).join(', ')})`
+        });
+      }
+    } else if (rawSpec && typeof rawSpec === 'object') {
+      for (const [k, v] of Object.entries(rawSpec)) {
+        const keys = k ? k.split('.') : [];
+        entries.push({
+          keys,
+          requested: Number(v),
+          label: keys.length ? `${rawParam}(${keys.map(s => `'${s}'`).join(', ')})` : rawParam
+        });
+      }
+    }
+    for (const {keys, requested, label} of entries) {
+      if (!Number.isFinite(requested)) continue;
+      const lookup = JSON.stringify(keys.map(part => part.toLowerCase()));
+      // Sparse GAMS parameters omit zero records.
+      const actual = byKey.has(lookup) ? byKey.get(lookup) : 0;
+      const matches = typeof actual === 'number' && Number.isFinite(actual) &&
+        Math.abs(actual - requested) <= 1e-9 * Math.max(1, Math.abs(requested));
+      if (!matches) {
+        warnings.push(
+          `Override '${label} = ${requested}' differed from the final parameter value (${actual}). The model may have reassigned it during execution.`
+        );
+      }
+    }
+  }
+  return warnings;
+}
+
+async function run(job, solver, emit) {
+  const {
+    source, files, modules, seconds = 60, gdx = false, preview = false,
+    listing = false, main = '', param_overrides = null, gams_args = null
+  } = job;
   const path = main.split('/');
   const filename = path.pop();
   const cwd = path.join('/');
+  emit('init', {message: solver ? 'Preparing isolated HiGHS workspace…' : 'Preparing virtual workspace and Wasm instance…'});
   const root = project(files, cwd);
   const wasi = new WASI([], [], [
     ...[0,1,2].map(() => new OpenFile(new File([]))),
@@ -61,10 +153,18 @@ async function run({source, files, modules, seconds = 60, gdx = false, preview =
   instance = new WebAssembly.Instance(modules[0], {env, wasi_snapshot_preview1: wasi.wasiImport});
   wasi.initialize(instance);
   const e = instance.exports;
-  const data = new TextEncoder().encode(JSON.stringify({source, options:{listing,filename:filename || null}}));
+  const options = {listing, filename:filename || null};
+  if (param_overrides && Object.keys(param_overrides).length) {
+    options.param_overrides = param_overrides;
+    // Enable strict engine validation so unknown parameter names fail with CallOptionError.
+    options.cli_options = [];
+  }
+  if (gams_args && Object.keys(gams_args).length) options.gams_args = gams_args;
+  const data = new TextEncoder().encode(JSON.stringify({source, options}));
   const start = e.reserve(data.length);
   new Uint8Array(e.memory.buffer, start, data.length).set(data);
-  const ptr = e.execute(seconds,gdx);
+  emit('execute', {message: solver ? 'Solving LP/MIP with offline HiGHS solver…' : 'Executing model in Web Worker…'});
+  const ptr = e.execute(seconds, gdx);
   const bytes = new Uint8Array(e.memory.buffer, ptr, e.length());
   const result = JSON.parse(new TextDecoder().decode(bytes));
   if (result.error || result.unsupported) {
@@ -73,16 +173,37 @@ async function run({source, files, modules, seconds = 60, gdx = false, preview =
       error.message = 'IPOPT is unavailable in this browser. Try the built-in solver if your model allows it.';
     if (/external code|allow.exec/i.test(error.message))
       error.message = 'External commands are disabled in this browser. Prepare the input files separately and remove the command.';
-    return {result:{error}, files:[], ...listingFiles(result.listing)};
+    return {type:'complete', runId:job.runId ?? 0, result:{error}, files:[], ...listingFiles(result.listing)};
   }
-  for (const s of result.solves || []) {
+  const solves = result.solves || [];
+  if (solves.length) {
+    emit('validate', {
+      total: solves.length,
+      message: `Verifying ${solves.length} solve${solves.length === 1 ? '' : 's'}…`
+    });
+  }
+  for (let i = 0; i < solves.length; i++) {
+    const s = solves[i];
+    emit('solve', {
+      index: i + 1,
+      total: solves.length,
+      model: s.model,
+      modelType: s.type,
+      solver: s.solver,
+      model_status: s.model_status,
+      solve_status: s.solve_status,
+      objective: s.objective,
+      rows: s.rows.length,
+      cols: s.columns.length,
+      message: `Solve ${i + 1}/${solves.length}: ${s.model} (${s.type.toUpperCase()}, model ${s.model_status}, solve ${s.solve_status})`
+    });
     const nonlinear = s.type === 'nlp' || s.type === 'qcp';
     // A one-row nonlinear model can reduce to a box search. Auglag and
     // IPOPT may reach different stationary points there. Decline if the
     // non-objective gradient needs a bound multiplier above engine tolerance.
     if (nonlinear && s.model_status === 2 && s.rows.length === 1 &&
         s.reduced_costs.slice(1).some(v => !Number.isFinite(v) || Math.abs(v) > 1e-6)) {
-      return {result:{unsupported:{line:s.line, message:'Cannot confirm this bound-dependent nonlinear optimum.'}}, files:[]};
+      return {type:'complete', runId:job.runId ?? 0, result:{unsupported:{line:s.line, message:'Cannot confirm this bound-dependent nonlinear optimum.'}}, files:[]};
     }
     const mixed = ['minlp','miqcp'].includes(s.type) && s.solver === 'minlp';
     const confirmed = nonlinear
@@ -95,7 +216,7 @@ async function run({source, files, modules, seconds = 60, gdx = false, preview =
         : ({2:'Iteration limit reached',3:'Resource limit reached',5:'Evaluation failed'})[s.solve_status];
       const message = (reason || 'No confirmed solution') + ' (' + s.type.toUpperCase() +
         ', model ' + s.model_status + ', solve ' + s.solve_status + ').';
-      return {result:{unsupported:{line:s.line,message}}, files:[]};
+      return {type:'complete', runId:job.runId ?? 0, result:{unsupported:{line:s.line,message}}, files:[]};
     }
   }
   const outputs = [];
@@ -104,21 +225,49 @@ async function run({source, files, modules, seconds = 60, gdx = false, preview =
   for (const [name, file] of dir.contents) {
     if (file instanceof File && !inputs.has(cwd ? cwd+'/'+name : name)) outputs.push([name,file.data]);
   }
-  const reply = {result, files:outputs, engineBytes:e.memory.buffer.byteLength};
+  emit('export', {message: 'Preparing local results and downloads…'});
+  const reply = {
+    type:'complete',
+    runId:job.runId ?? 0,
+    result,
+    files:outputs,
+    engineBytes:e.memory.buffer.byteLength,
+    overrideWarnings: checkOverrideWarnings(param_overrides, result.state)
+  };
   if (gdx && e.gdx_length()) {
     reply.gdx = new Blob([new Uint8Array(e.memory.buffer,e.gdx_data(),e.gdx_length())]);
   }
   if (preview) {
     reply.csv = csv(result);
     Object.assign(reply,listingFiles(result.listing));
-    // Snapshot the original JSON in the worker. Only clone the visible rows.
+    // Snapshot the original JSON in the worker. Only clone the visible rows
+    // for the primary DOM tables, while keeping full last-solve primal/dual
+    // arrays for exact scenario comparison and comparison.csv export.
     reply.json = new Blob([bytes],{type:'application/json'});
-    const {state,before,solves,gdx_error} = result;
+    reply.parameters = extractParameters(result);
+    const {state,before,solves:rawSolves,gdx_error} = result;
+    const lastSolve = rawSolves.at(-1);
+    if (lastSolve) {
+      reply.comparisonSolve = {
+        model: lastSolve.model,
+        type: lastSolve.type,
+        solver: lastSolve.solver,
+        model_status: lastSolve.model_status,
+        solve_status: lastSolve.solve_status,
+        objective: lastSolve.objective,
+        columns: lastSolve.columns,
+        primal: lastSolve.primal,
+        rows: lastSolve.rows,
+        duals: lastSolve.duals
+      };
+    }
     reply.result = {gdx_error, state:{displays:state.displays,
       symbols_omitted:state.symbols_omitted || before?.symbols_omitted},
-      solves:solves.map(s => ({
-        model:s.model, type:s.type, model_status:s.model_status, solve_status:s.solve_status,
-        objective:s.objective, total:s.columns.length, columns:s.columns.slice(0,500),
+      solves:rawSolves.map(s => ({
+        model:s.model, type:s.type, solver:s.solver,
+        model_status:s.model_status, solve_status:s.solve_status,
+        objective:s.objective,
+        total:s.columns.length, columns:s.columns.slice(0,500),
         rowCount:s.rows.length, rows:s.rows.slice(0,500),
         levels:s.equation_levels.slice(0,500), duals:s.duals.slice(0,500),
         primal:s.primal.slice(0,500), reduced_costs:s.reduced_costs.slice(0,500)
@@ -127,23 +276,46 @@ async function run({source, files, modules, seconds = 60, gdx = false, preview =
   return reply;
 }
 
-async function execute(job) {
-  try { return await run(job); }
+async function execute(job, emit) {
+  try { return await run(job, null, emit); }
   catch (e) {
     if (e !== needsHighs) throw e;
+    emit('solver-load', {message: 'Loading cached HiGHS Wasm solver…'});
     const [{bridge}, module] = await Promise.all([
       import('./highs.js'), WebAssembly.compileStreaming(fetch('./highs.wasm'))
     ]);
-    return run(job, {bridge, module});
+    return run(job, {bridge, module}, emit);
   }
 }
 
 self.onmessage = async event => {
-  try { postMessage(await execute(event.data)); }
+  const job = event.data;
+  if (job?.type === 'ping') {
+    postMessage({type:'ready'});
+    return;
+  }
+  const started = performance.now();
+  const stream = job?.progress === true;
+  const emit = (phase, detail = {}) => {
+    if (!stream) return;
+    postMessage({
+      type: 'progress',
+      runId: job.runId ?? 0,
+      scenario: job.scenario || '',
+      phase,
+      elapsedMs: Math.round(performance.now() - started),
+      ...detail
+    });
+  };
+  try {
+    const reply = await execute(job, emit);
+    reply.elapsedMs = Math.round(performance.now() - started);
+    postMessage(reply);
+  }
   catch (error) {
     const message = error instanceof WebAssembly.RuntimeError || error instanceof RangeError
       ? 'The engine stopped unexpectedly. Its memory limit is 512 MiB. The browser may have less available. No results were accepted.'
       : 'Could not run this model. ' + error.message;
-    postMessage({result:{error:{message}},files:[]});
+    postMessage({type:'complete', runId:job?.runId ?? 0, result:{error:{message}}, files:[]});
   }
 };
