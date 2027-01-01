@@ -1,0 +1,18 @@
+{
+  "name": "OpenGAMS Offline Scenario Runner",
+  "short_name": "OpenGAMS",
+  "description": "100% offline, local-only GAMS model and scenario runner powered by WebAssembly.",
+  "start_url": "./",
+  "scope": "./",
+  "display": "standalone",
+  "background_color": "#f5f7f8",
+  "theme_color": "#173946",
+  "icons": [
+    {
+      "src": "icon.svg",
+      "sizes": "any",
+      "type": "image/svg+xml",
+      "purpose": "any"
+    }
+  ]
+}
