@@ -220,6 +220,12 @@ impl System {
         })
     }
 
+    /// Whether the slopes and the curvature at a point prove a minimum.
+    pub(super) fn is_sharp(&mut self, c: &Candidate, at: &Primal) -> bool {
+        let face = self.face(c, at);
+        self.is_strict(c, at, &face)
+    }
+
     pub(super) fn local_minimum(
         &mut self,
         p: &Problem,
