@@ -144,10 +144,18 @@ impl Real {
         };
         f64::from_bits(sign | mag)
     }
+    pub fn duplicate(&self) -> Self {
+        self.clone()
+    }
     pub fn unary_bounds(&self, op: Unary) -> Option<[Self; 2]> {
         let lo = self.unary(op, Down)?;
         let hi = self.unary(op, Up)?;
         (lo.compare(&hi) != Ordering::Greater).then_some([lo, hi])
+    }
+    pub fn unary_exact(&self, op: Unary) -> Option<(Self, Option<Self>)> {
+        let [lo, hi] = self.unary_bounds(op)?;
+        let exact = lo.compare(&hi) == Ordering::Equal;
+        Some((lo, (!exact).then_some(hi)))
     }
     pub fn binary_bounds(&self, op: Binary, rhs: &Self) -> Option<[Self; 2]> {
         let lo = self.binary(op, rhs, Down)?;
@@ -157,6 +165,11 @@ impl Real {
             hi = lo.clone();
         }
         (lo.compare(&hi) != Ordering::Greater).then_some([lo, hi])
+    }
+    pub fn binary_exact(&self, op: Binary, rhs: &Self) -> Option<(Self, Option<Self>)> {
+        let [lo, hi] = self.binary_bounds(op, rhs)?;
+        let exact = lo.compare(&hi) == Ordering::Equal;
+        Some((lo, (!exact).then_some(hi)))
     }
     // astro-float 0.9.6 documents correct rounding of individual operations
     // (not compound expressions). Up/Down in astro-float-num 0.3.7 round
