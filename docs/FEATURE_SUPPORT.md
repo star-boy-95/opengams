@@ -278,7 +278,7 @@ IPOPT's tolerances are absolute, so OpenGAMS changes units where that matters an
 
 ### LP and MIP results
 
-Solvers work with tolerances. `1000*x - 1000.0000000001*y` with `x =e= y` falls without end, but only by 1e-10 for each unit, which a solver takes for 0. So their claims are checked in rational arithmetic. For an `LP` that is a proof, and with it for every node of `bnb`. For a `MIP` solved by `highs`, `scipy`, `scip` or `glpk` it is not, since their search leaves nothing to check:
+Solvers work with tolerances. `1000*x - 1000.0000000001*y` with `x =e= y` falls without end, but only by 1e-10 for each unit, which a solver takes for 0. So their claims are checked in rational arithmetic. For an `LP` that is a proof, and with it for every node of `bnb`. With the Python engine this proof is for the rounded coefficients (see "Irrational coefficients" below). For a `MIP` solved by `highs`, `scipy`, `scip` or `glpk` it is not, since their search leaves nothing to check:
 
 | Model status | `LP` with any solver, `MIP` with `bnb` | `MIP` with `highs`, `scipy`, `scip` or `glpk` |
 |---|---|---|
@@ -290,7 +290,7 @@ Solvers work with tolerances. `1000*x - 1000.0000000001*y` with `x =e= y` falls 
 
 **Feasibility tolerance.** A solution satisfies rows, bounds and integrality within the usual tolerances, 1e-6 or less, and is still called optimal. The equation `e.. 0 =e= 5e-7;` therefore counts as satisfied, and `x.lo = 5e-10; x.up = 0.5;` still admits 0 for an integer variable `x`. This holds for a row whose variables are all fixed, too. If such differences matter, state the model in other units (here, `e.. 0 =e= 5;` with everything in millionths is infeasible).
 
-**Irrational coefficients with the Python engine.** The Python engine reads `sqrt(2)` as the 16 digits that the computer stores. An infeasible linear model can then look unbounded: with `y =e= sqrt(2)*x`, `w =e= sqrt(3)*y` and `w - sqrt(6)*x =g= 1`, a maximum of `x` is reported as `3 Unbounded`, although `w - sqrt(6)*x` is always 0. The Rust engine reports 6 or 7. If you use the Python engine and such a model is called unbounded, check whether its equations contradict each other.
+**Irrational coefficients with the Python engine.** The Python engine reads `sqrt(2)` as the 16 digits that the computer stores. An infeasible linear model can then look unbounded: with `y =e= sqrt(2)*x`, `w =e= sqrt(3)*y` and `w - sqrt(6)*x =g= 1`, a maximum of `x` is reported as `3 Unbounded`, although `w - sqrt(6)*x` is always 0. The Rust engine reports 6 or 7. If you use the Python engine and such a model is called unbounded, check whether its equations contradict each other before you change bounds.
 
 **Goals one after the other.** A limit taken from an earlier solution, such as `y.lo = y.l;`, leaves no room for rounding. The level is rounded to 16 digits, so the limit can be one rounding error beyond what the model can reach. For the numbers as written the model is then infeasible, and both engines may say so. Leave a small margin: `y.lo = y.l - 1e-6*abs(y.l);`.
 
@@ -304,7 +304,7 @@ Solvers work with tolerances. `1000*x - 1000.0000000001*y` with `x =e= y` falls 
 
 **What the Rust engine adds.** After a solver has stopped, the Rust engine tries to improve the point with Newton's method, in the units of the model or in units in which its quantities are near 1. A better point takes the place of the first one if it passes all checks. An example is a savings plan over 200 years with a discount factor of 0.9, where late consumption hardly counts in welfare: in 0.7.3 it was off by up to 49 % with status 2, and now it is right. If the search finds nothing, the first point stays. If an equation or a limit is off by more than a thousandth of its own terms, the status is 7 and not 2, and the message asks for units in which the values are near 1. What to expect:
 
-- **If the objective is very small, below about 1e-6 in absolute value, the solvers stop early.** An example is a policy model over 25 periods with a lower bound of 0 on the interest rate, which minimizes squared gaps. The engine then searches on, and in our tests the rates were the same in percent and in decimals down to 1e-6. With the Python engine such rates can still be wrong with status 2. Write rates in percent there, or multiply the objective by a constant.
+- **If the objective is very small, below about 1e-6 in absolute value, the solvers can stop early.** An example is a policy model over 25 periods with a lower bound of 0 on the interest rate, which minimizes squared gaps. The engine then searches on, and in our tests the rates were the same in percent and in decimals down to 1e-6. With the Python engine such rates can still be wrong with status 2. Write rates in percent there, or multiply the objective by a sufficiently large positive constant. How large depends on the model: with rates in units of 1e-6, a factor of 10000 was not enough in our test. So compare the result with one in percent.
 
 - A level that should be 0 can be off by 1e-6 of the other terms in its equations.
 - Where the objective is flat, no digit is certain. An example is abatement in the last period of a climate model, whose cost `mu**2.6` has neither slope nor curvature at 0. It can end at 1e-3 or at 1e-12. With money in single dollars, such a model often ends with status 7.

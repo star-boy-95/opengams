@@ -451,7 +451,7 @@ A zero exit code alone does not certify a solution. **Read `modelStat` first, th
 | `6 Intermediate Infeasible` | The search ended without an answer, and the point violates the model or there is no point. **Never use these levels as a solution.** The message gives the largest violation if there is one to measure. |
 | `4 Infeasible`, `10 Integer Infeasible` | The constraints cannot hold together. Check the data and bounds. |
 | `5 Locally Infeasible` | The search found no point that satisfies the model. That is no proof: another start may help. |
-| `3 Unbounded` | The objective can improve without end. Often a bound is missing. |
+| `3 Unbounded` | The objective can improve without end. Often a bound is missing. With the Python engine and square roots or other irrational coefficients, [check first](FEATURE_SUPPORT.md#lp-and-mip-results) whether equations contradict each other. |
 | `12 Error Unknown`, `14 No Solution Returned` | No usable solution was returned. If the solver reached a limit, check the starting values and the limit. |
 
 Check the status before you copy levels to the next scenario. After a failed solve they can look plausible: see [levels after a solve](FEATURE_SUPPORT.md#levels-after-a-solve).
