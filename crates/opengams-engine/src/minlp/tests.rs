@@ -610,3 +610,23 @@ fn a_run_along_an_unbounded_direction_is_no_integer_solution() {
         "{sol}"
     );
 }
+
+#[test]
+fn the_final_check_allows_the_rounding_of_a_large_objective_too() {
+    if !available() {
+        return;
+    }
+    // By enumeration x=4, b=3 is the best: 80e9 - 144e9 + 18e9.
+    let out = run_model(
+        "integer variables x,b;x.up=8;b.up=3;free variable y,z;equations o,d,r;
+         o..z=e=5e9*sqr(y/1e8)-12e9*(y/1e8)*b+2e9*b*b;d..y=e=1e8*x;r..x+b=l=7;
+         model m/all/;solve m using minlp min z;",
+    );
+    let sol = &out["solves"][0];
+    assert_eq!(sol["model_status"], 1, "{sol}");
+    assert_eq!(sol["solve_status"], 1, "{sol}");
+    assert!(
+        (sol["objective"].as_f64().unwrap() + 46e9).abs() < 0.01,
+        "{sol}"
+    );
+}
