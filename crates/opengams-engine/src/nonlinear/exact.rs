@@ -4580,17 +4580,23 @@ mod tests {
              b.. 0.001*(y1/0.001 - 1/3*x1*y0/0.001) =e= 0;
              x0.lo=-1000; x0.up=1000; x1.lo=-1; x1.up=1; y0.lo=-0.002; x0.l=0.5; x1.l=0.5;
              option nlp=auglag; Model m/all/; Solve m using nlp min z;";
-        for (source, right) in [
-            (square, -293.967211),
-            (fourth, 1e6),
-            (start, 1e3),
-            (pair, 999998.370576),
-        ] {
+        for (source, right) in [(square, -293.967211), (fourth, 1e6), (pair, 999998.370576)] {
             let Some(s) = solve(source) else { return };
             assert_eq!(s["model_status"], 2, "{s}");
             let z = s["objective"].as_f64().unwrap();
             assert!((z - right).abs() < 1e-3, "{z}");
         }
+        // The third model is unbounded far from its start. With some
+        // processors IPOPT runs off there when the engine restarts it beside
+        // the minimum, which then gets no verdict. The search has to find it.
+        let source = start.replace("Model m/all/; Solve m using nlp min z;", "model test/all/;");
+        let (p, s) = crate::nonlinear::newton::tests::with_objective(&source, "nlp", "z");
+        let claim = crate::results::Solution {
+            primal: p.cols.iter().map(|v| v.initial).collect(),
+            ..Default::default()
+        };
+        let found = super::search(&p, &s, &claim, 30.).unwrap();
+        assert!((found.candidate.primal[0] - 1e3).abs() < 1e-3);
     }
 
     /// At v=s, w=s**2, t=s**3 and y=t/2 the objective falls by 0.25*s**6. The
