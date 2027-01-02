@@ -196,6 +196,16 @@ pub(crate) fn algebraic(row: &Row, x: &[f64]) -> Option<([f64; 2], Slopes)> {
     ))
 }
 
+/// The slopes that `slopes` gives, if binary64 alone settles all of them.
+pub(crate) fn settled(row: &Row, x: &[f64]) -> Option<Slopes> {
+    let mut terms = certain::slopes(&row.expression, x)?;
+    terms.retain(|_, g| *g != 0.);
+    Some(Slopes {
+        terms,
+        ..Slopes::default()
+    })
+}
+
 /// Every slope of the row as written, for a search that needs them all.
 pub(crate) fn written(row: &Row, x: &[f64]) -> Option<BTreeMap<usize, f64>> {
     enclosed(row, x)?
