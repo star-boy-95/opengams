@@ -1745,6 +1745,7 @@ pub(crate) fn generate_at(
                 var_fields_struct,
                 var_fields_value,
                 slots: b.slots,
+                misfit: Default::default(),
                 cols,
                 held: b.held_slots,
                 rows: b.row_templates,
