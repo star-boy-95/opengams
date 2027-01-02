@@ -423,13 +423,11 @@ impl Certificate {
         } else {
             objective
         };
-        // Clarabel does not see the constant, which can hide large terms in
-        // a small value, and says nothing about the size of small costs.
+        // A constant says nothing about the size of small costs.
         let floor = unit.unwrap_or(1.0);
-        let size = unit.map_or(0.0, |_| adjusted.abs()).max(objective.abs());
         let whole = if floor < 1.0 { 0.0 } else { objective.abs() };
         let tol = (abs * floor)
-            .max(rel * size)
+            .max(rel * objective.abs())
             .min(1e-6 * adjusted.abs().max(floor));
         let cost = objective - offset.unwrap_or(0.0);
         let excess = 1e-6 * cost.abs().max(whole).max(floor);

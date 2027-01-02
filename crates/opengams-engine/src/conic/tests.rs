@@ -368,6 +368,27 @@ fn tiny_objectives_keep_their_status_with_highs() {
 }
 
 #[test]
+fn a_constant_that_cancels_the_costs_allows_no_larger_gap() {
+    // 1e-6 of the 1,000 would allow 10,000 times the minimum.
+    for (costs, demand) in [
+        ("1e-7*x + 2e-7*y", "10000000001"),
+        ("x + 2*y", "1000.0000001"),
+    ] {
+        let mut out = run(&Job {
+            source: format!(
+                "option lp=clarabel; positive variables x, y; variable z; equations o, c;
+                 o.. z =e= {costs} - 1000; c.. x + y =g= {demand};
+                 model m/all/; solve m using lp min z;"
+            ),
+            ..Job::default()
+        });
+        let r = out["solves"][0].take();
+        let far = (r["objective"].as_f64().unwrap() - 1e-7).abs() > 2e-9;
+        assert!(r["model_status"] != 1 || !far, "{r}");
+    }
+}
+
+#[test]
 fn a_moved_point_is_measured_by_its_own_value() {
     // The point of the interior method is off by 1e-8 in x, which costs
     // millions. The gap allowed for that value would accept any z.
