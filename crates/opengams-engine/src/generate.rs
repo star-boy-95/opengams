@@ -17,7 +17,7 @@ use crate::algebra::{self, Affine, Reduction, Step};
 use crate::arithmetic::Op;
 use crate::ast::*;
 use crate::error::{Diagnostic, Result};
-use crate::fields::{LEVEL, SCALE};
+use crate::fields::{LEVEL, LOWER, SCALE};
 use crate::index::Domain;
 use crate::runtime::{Env, Runtime};
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -303,7 +303,9 @@ struct Builder<'a> {
     branches: branches::Branches,
     /// Sums without variables that test their conditions term by term.
     apart: HashSet<Id>,
-    /// Parametric template capture state (#92).
+    /// Parametric template capture state (#92). What the equations read is noted
+    /// even if a part of them rules a template out.
+    capture: bool,
     template_ok: bool,
     slots: Vec<template::SlotSource>,
     slot_map: HashMap<template::SlotSource, usize>,
@@ -372,6 +374,9 @@ impl<'a> Builder<'a> {
                 .get(name)
                 .is_some_and(|all| all.contains_key(&owned));
             self.p.hold(name, &owned, lo);
+            if self.capture && self.checking_omitted {
+                self.var_fields_value_read.insert((name.to_owned(), LOWER));
+            }
             if self.template_ok && !self.checking_omitted {
                 if !lo.is_finite() {
                     self.template_ok = false;
@@ -631,6 +636,18 @@ impl<'a> Builder<'a> {
         env: &Env,
         op_pos: usize,
     ) -> Result<f64> {
+        if self.capture && self.checking_omitted {
+            // No slot holds this value, but another one may have no result.
+            if r.attr.is_empty() {
+                if !self.params_value_read.contains(&r.name) {
+                    self.params_value_read.insert(r.name.clone());
+                }
+            } else if let Some(vs) = rt.vars.get(&r.name)
+                && let Ok(Some(field)) = vs.which(&r.name, &r.attr, r.line)
+            {
+                self.var_fields_value_read.insert((r.name.clone(), field));
+            }
+        }
         let mut slot_source = None;
         let value = if let Some(read) = self.reads.get_mut(&id)
             && let Some(x) = read.value(rt, env)
@@ -1168,6 +1185,11 @@ impl<'a> Builder<'a> {
         todo.extend(eq.head.args.iter().rev().map(|&a| (a, 0, true)));
         while let Some((id, frame, in_cond)) = todo.pop() {
             let node = &rt.program.exprs[id];
+            if let Expr::Call(name, args) = &node.expr
+                && template::reads_more(rt, name, args)
+            {
+                self.template_ok = false;
+            }
             match &node.expr {
                 Expr::Call(name, _) if name == "$undf" => {
                     return Err(Diagnostic::eval(node.line, "UNDF needs $onUndf"));
@@ -1178,14 +1200,14 @@ impl<'a> Builder<'a> {
                         if let Some(vr) = reads::VarRead::resolve(rt, r, vid) {
                             self.var_reads.insert(id, vr);
                         }
-                        if self.template_ok {
+                        if self.capture {
                             self.vars_fixed_read.insert(r.name.clone());
                         }
                     } else {
                         if let Some(read) = reads::Read::resolve(rt, r) {
                             self.reads.insert(id, read);
                         }
-                        if self.template_ok {
+                        if self.capture {
                             if r.attr.is_empty() && rt.params.contains_key(&r.name) {
                                 self.params_struct_read.insert(r.name.clone());
                                 if in_cond {
@@ -1245,7 +1267,15 @@ impl<'a> Builder<'a> {
                     todo.push((args[1], frame, true));
                     todo.push((args[0], frame, in_cond));
                 }
-                Expr::Call(_, args) if conditions::boolean(&node.expr) => {
+                // The number of records is a matter of the structure.
+                Expr::Call(name, args) if name == "card" => {
+                    todo.extend(args.iter().rev().map(|&a| (a, frame, false)));
+                }
+                // Their results enter the rows as numbers without a source.
+                Expr::Call(name, args)
+                    if conditions::boolean(&node.expr)
+                        || matches!(name.as_str(), "ord" | "sameas" | "diag") =>
+                {
                     todo.extend(args.iter().rev().map(|&a| (a, frame, true)));
                 }
                 Expr::Tuple(args) | Expr::Call(_, args) => {
@@ -1599,6 +1629,7 @@ pub(crate) fn generate_at(
             refused: (s.kind != "dnlp").then(|| s.kind.to_ascii_uppercase()),
             ..Default::default()
         },
+        capture: should_capture,
         template_ok: should_capture,
         ..Builder::default()
     };
@@ -1618,7 +1649,7 @@ pub(crate) fn generate_at(
                 format!("Objective variable '{obj}' must be a scalar variable"),
             ));
         }
-        if b.template_ok {
+        if b.capture {
             b.vars_fixed_read.insert(obj.clone());
         }
         b.column(rt, obj, vec![], true, s.line, 0)?;
@@ -1701,80 +1732,79 @@ pub(crate) fn generate_at(
         }
     }
     b.p.validate(rt, s)?;
-    if b.template_ok
-        && b.p.branches.is_empty()
-        && b.p.omitted.is_empty()
-        && b.p.off.is_none()
-        && b.constants.is_clean()
-        && b.row_templates.len() == b.p.rows.len()
-    {
-        let sets = rt
-            .sets
-            .iter()
-            .map(|(n, set)| (n.clone(), set.version))
-            .collect();
-        let params_struct = b
-            .params_struct_read
-            .iter()
-            .filter_map(|n| Some((n.clone(), rt.params.get(n)?.structure_version)))
-            .collect();
-        let params_value = b
-            .params_value_read
-            .iter()
-            .filter_map(|n| Some((n.clone(), rt.params.get(n)?.value_version)))
-            .collect();
-        let vars_fixed = b
-            .vars_fixed_read
-            .iter()
-            .filter_map(|n| Some((n.clone(), rt.vars.get(n)?.fixed_version)))
-            .collect();
-        let var_fields_struct = b
-            .var_fields_struct_read
-            .iter()
-            .filter_map(|(n, f)| Some((n.clone(), *f, rt.vars.get(n)?.field_structure_version[*f])))
-            .collect();
-        let var_fields_value = b
-            .var_fields_value_read
-            .iter()
-            .filter_map(|(n, f)| Some((n.clone(), *f, rt.vars.get(n)?.field_value_version[*f])))
-            .collect();
-        let cols =
-            b.p.cols
+    if b.capture {
+        b.keep_template(rt, s);
+    }
+    Ok((b.p, b.constants, b.branches))
+}
+
+impl Builder<'_> {
+    /// Stores the template of this solve, or only what it read if it has none.
+    fn keep_template(&mut self, rt: &Runtime<'_>, s: &Solve) {
+        let fits = self.template_ok
+            && self.p.branches.is_empty()
+            && self.p.omitted.is_empty()
+            && self.p.off.is_none()
+            && self.constants.is_clean()
+            && self.row_templates.len() == self.p.rows.len();
+        let structure = template::Structure {
+            options: self.p.options.clone(),
+            defs_version: rt.defs_version,
+            labels_len: rt.labels.spelling.len(),
+            sets: rt
+                .sets
                 .iter()
-                .map(|c| template::ColTemplate {
-                    name: c.name.clone(),
-                    key: c.key.clone(),
-                    integer: c.integer,
+                .map(|(n, set)| (n.clone(), set.version))
+                .collect(),
+            params_struct: self
+                .params_struct_read
+                .iter()
+                .filter_map(|n| Some((n.clone(), rt.params.get(n)?.structure_version)))
+                .collect(),
+            params_value: self
+                .params_value_read
+                .iter()
+                .filter_map(|n| Some((n.clone(), rt.params.get(n)?.value_version)))
+                .collect(),
+            vars_fixed: self
+                .vars_fixed_read
+                .iter()
+                .filter_map(|n| Some((n.clone(), rt.vars.get(n)?.fixed_version)))
+                .collect(),
+            var_fields_struct: self
+                .var_fields_struct_read
+                .iter()
+                .filter_map(|(n, f)| {
+                    Some((n.clone(), *f, rt.vars.get(n)?.field_structure_version[*f]))
                 })
-                .collect();
+                .collect(),
+            var_fields_value: self
+                .var_fields_value_read
+                .iter()
+                .filter_map(|(n, f)| Some((n.clone(), *f, rt.vars.get(n)?.field_value_version[*f])))
+                .collect(),
+        };
+        let cols = self.p.cols.iter().map(|c| template::ColTemplate {
+            name: c.name.clone(),
+            key: c.key.clone(),
+            integer: c.integer,
+        });
+        let template = fits.then(|| template::ModelTemplate {
+            slots: std::mem::take(&mut self.slots),
+            cols: cols.collect(),
+            held: std::mem::take(&mut self.held_slots),
+            rows: std::mem::take(&mut self.row_templates),
+        });
         let key = template::CacheKey {
             model: s.name.clone(),
             kind: s.kind.clone(),
             objective: s.objective.clone(),
             maximize: s.maximize,
             line: s.line,
-            hold: b.hold,
+            hold: self.hold,
         };
-        rt.model_cache.insert(
-            key,
-            template::ModelTemplate {
-                options: b.p.options.clone(),
-                defs_version: rt.defs_version,
-                labels_len: rt.labels.spelling.len(),
-                sets,
-                params_struct,
-                params_value,
-                vars_fixed,
-                var_fields_struct,
-                var_fields_value,
-                slots: b.slots,
-                cols,
-                held: b.held_slots,
-                rows: b.row_templates,
-            },
-        );
+        rt.model_cache.insert(&key, structure, template);
     }
-    Ok((b.p, b.constants, b.branches))
 }
 
 impl Problem {
