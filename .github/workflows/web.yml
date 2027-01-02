@@ -42,3 +42,14 @@ jobs:
             export CHROMIUM=/usr/bin/google-chrome
           fi
           npm test
+      - name: Benchmark on the Windows CI machine, with and without limits
+        if: runner.os == 'Windows'
+        working-directory: web
+        run: |
+          npm run benchmark
+          cat bench-results/benchmark.md >> "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: always() && runner.os == 'Windows'
+        with:
+          name: browser-benchmark-windows-ci
+          path: web/bench-results/

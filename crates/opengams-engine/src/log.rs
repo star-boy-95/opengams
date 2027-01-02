@@ -14,6 +14,13 @@ pub trait Recorder: std::fmt::Debug {
     fn solved(&self, record: &serde_json::Value) -> bool;
 }
 
+/// The host's way to follow a long program. Each call reports a solve whose
+/// results are in place. The host cannot change them, and a later statement
+/// can still end the program without a result.
+pub trait Progress: std::fmt::Debug {
+    fn solved(&self, summary: &serde_json::Value);
+}
+
 #[derive(Debug, Default, Serialize)]
 #[serde(transparent)]
 pub(crate) struct Log {
@@ -128,6 +135,41 @@ mod tests {
         assert!(out["messages"].is_array(), "{out}");
         assert!(out["origins"]["2"].is_array(), "{out}");
         assert_eq!(taker.0.borrow()[..3], ["1.0", "2.0", "3.0"]);
+    }
+
+    #[derive(Debug, Default)]
+    struct Follower(RefCell<Vec<serde_json::Value>>);
+    impl Progress for Follower {
+        fn solved(&self, summary: &serde_json::Value) {
+            self.0.borrow_mut().push(summary.clone());
+        }
+    }
+
+    #[test]
+    fn progress_hears_each_solve_before_the_program_ends() {
+        let follower = Rc::new(Follower::default());
+        let out = run(&Job {
+            source: "variable x; equation e; scalar k /0/; e.. x =g= k; model m /e/;
+                while(k < 2, k = k + 1; solve m using lp min x);
+                positive variable y; equation f; f.. y =l= -1; model n /f/;
+                solve n using lp max y; abort 'stop';"
+                .into(),
+            options: Options {
+                progress: Some(follower.clone()),
+                ..Default::default()
+            },
+        });
+        assert_eq!(out["error"]["message"], "Aborted: stop", "{out}");
+        let heard = follower.0.borrow();
+        assert_eq!(heard.len(), 3, "{heard:?}");
+        assert_eq!(heard[1]["objective"], 2.0);
+        assert_eq!(heard[1]["max_infeasibility"], 0.0);
+        assert_eq!(
+            (&heard[1]["rows"], &heard[1]["cols"]),
+            (&1.into(), &1.into())
+        );
+        assert_eq!(heard[2]["model_status"], out["solves"][2]["model_status"]);
+        assert_ne!(heard[2]["model_status"], 1, "{heard:?}");
     }
 
     #[test]

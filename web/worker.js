@@ -150,6 +150,15 @@ async function run(job, solver, emit) {
     : Object.fromEntries(WebAssembly.Module.imports(modules[0])
         .filter(i => i.module === 'env' && i.name.startsWith('Highs_'))
         .map(i => [i.name, requestHighs]));
+  // Called from inside execute(). The message reaches the page while the
+  // program goes on. The checks below still decide what the run accepts.
+  let solved = 0;
+  env.og_solved = (data, length) => {
+    const {type, ...s} = JSON.parse(new TextDecoder().decode(new Uint8Array(instance.exports.memory.buffer, data, length)));
+    solved += 1;
+    emit('solve', {...s, modelType: type, index: solved,
+      message: `Solve ${solved}: ${s.model} (${type.toUpperCase()}, model ${s.model_status}, solve ${s.solve_status})`});
+  };
   instance = new WebAssembly.Instance(modules[0], {env, wasi_snapshot_preview1: wasi.wasiImport});
   wasi.initialize(instance);
   const e = instance.exports;
@@ -182,21 +191,7 @@ async function run(job, solver, emit) {
       message: `Verifying ${solves.length} solve${solves.length === 1 ? '' : 's'}…`
     });
   }
-  for (let i = 0; i < solves.length; i++) {
-    const s = solves[i];
-    emit('solve', {
-      index: i + 1,
-      total: solves.length,
-      model: s.model,
-      modelType: s.type,
-      solver: s.solver,
-      model_status: s.model_status,
-      solve_status: s.solve_status,
-      objective: s.objective,
-      rows: s.rows.length,
-      cols: s.columns.length,
-      message: `Solve ${i + 1}/${solves.length}: ${s.model} (${s.type.toUpperCase()}, model ${s.model_status}, solve ${s.solve_status})`
-    });
+  for (const s of solves) {
     const nonlinear = s.type === 'nlp' || s.type === 'qcp';
     // A one-row nonlinear model can reduce to a box search. Auglag and
     // IPOPT may reach different stationary points there. Decline if the
@@ -276,14 +271,22 @@ async function run(job, solver, emit) {
   return reply;
 }
 
+// With an offline copy, the service worker answers from its cache and HiGHS is
+// loaded only when a model needs it. Without one it is loaded at the start, so
+// that a run makes no network request. A failed load is tried again later.
+let highs = null;
+function loadHighs() {
+  highs ??= Promise.all([import('./highs.js'), WebAssembly.compileStreaming(fetch('./highs.wasm'))])
+    .catch(error => { highs = null; throw error; });
+  return highs;
+}
+
 async function execute(job, emit) {
   try { return await run(job, null, emit); }
   catch (e) {
     if (e !== needsHighs) throw e;
-    emit('solver-load', {message: 'Loading cached HiGHS Wasm solver…'});
-    const [{bridge}, module] = await Promise.all([
-      import('./highs.js'), WebAssembly.compileStreaming(fetch('./highs.wasm'))
-    ]);
+    emit('solver-load', {message: 'Starting HiGHS. The model starts again.'});
+    const [{bridge}, module] = await loadHighs();
     return run(job, {bridge, module}, emit);
   }
 }
@@ -291,6 +294,7 @@ async function execute(job, emit) {
 self.onmessage = async event => {
   const job = event.data;
   if (job?.type === 'ping') {
+    if (job.preload) try { await loadHighs(); } catch {}
     postMessage({type:'ready'});
     return;
   }

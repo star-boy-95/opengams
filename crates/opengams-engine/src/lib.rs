@@ -139,6 +139,9 @@ pub struct Options {
     /// Takes the detailed records of the solves, one by one.
     #[serde(skip)]
     pub recorder: Option<std::rc::Rc<dyn log::Recorder>>,
+    /// Hears of each solve of the reply as soon as it ends.
+    #[serde(skip)]
+    pub progress: Option<std::rc::Rc<dyn log::Progress>>,
     /// The last of two that set the same option counts.
     #[serde(deserialize_with = "source::call::read")]
     pub gams_args: Option<std::collections::BTreeMap<String, String>>,
@@ -195,6 +198,7 @@ impl Default for Options {
             caller: None,
             listener: None,
             recorder: None,
+            progress: None,
             gams_args: None,
             solver: None,
             host_solvers: Vec::new(),
