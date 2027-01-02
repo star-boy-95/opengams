@@ -482,31 +482,6 @@ impl Program {
         }
         true
     }
-    #[cfg(feature = "native")]
-    fn abs_forward(&self) -> Vec<f64> {
-        let mut abs_grad = vec![0.; self.topology.schedule.slots];
-        abs_grad[..self.n].fill(1.);
-        for edges in self.topology.schedule.forward.values() {
-            for group in edges.chunk_by(|x, y| x[0] == y[0]) {
-                abs_grad[group[0][0]] = group
-                    .iter()
-                    .map(|&[_, factor, source]| self.first[factor].abs() * abs_grad[source])
-                    .sum();
-            }
-        }
-        abs_grad
-    }
-    #[cfg(feature = "native")]
-    pub(crate) fn jacobian_abs(&mut self, x: &[f64], out: &mut [f64]) -> bool {
-        if out.len() != self.topology.jac.len() || !self.forward(x) {
-            return false;
-        }
-        let abs_grad = self.abs_forward();
-        for (v, &[_, _, slot]) in out.iter_mut().zip(&self.topology.schedule.jacobian) {
-            *v = abs_grad[slot];
-        }
-        true
-    }
     pub fn hessian(&mut self, x: &[f64], weights: &[f64], out: &mut [f64]) -> bool {
         if out.len() != self.topology.hess.len()
             || weights.len() != self.topology.roots.len()
@@ -532,36 +507,6 @@ impl Program {
             .zip(&self.topology.destinations)
         {
             out[slot] += self.adj[node] * self.second[d2] * self.grad[a] * self.grad[b];
-        }
-        true
-    }
-    #[cfg(feature = "native")]
-    pub(crate) fn hessian_abs(&mut self, x: &[f64], weights: &[f64], out: &mut [f64]) -> bool {
-        if out.len() != self.topology.hess.len()
-            || weights.len() != self.topology.roots.len()
-            || !self.forward(x)
-        {
-            return false;
-        }
-        let abs_grad = self.abs_forward();
-        let mut abs_adj = vec![0.; self.adj.len()];
-        for (&root, &w) in self.topology.roots.iter().zip(weights) {
-            abs_adj[root] += w.abs();
-        }
-        for group in self.topology.schedule.reverse.values().rev() {
-            for &[node, coef, child] in group {
-                abs_adj[child] += abs_adj[node] * self.first[coef].abs();
-            }
-        }
-        out.fill(0.);
-        for (&[node, d2, a, b, _, _], &slot) in self
-            .topology
-            .schedule
-            .pairs
-            .iter()
-            .zip(&self.topology.destinations)
-        {
-            out[slot] += (abs_adj[node] * self.second[d2]).abs() * abs_grad[a] * abs_grad[b];
         }
         true
     }

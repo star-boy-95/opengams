@@ -64,7 +64,9 @@ impl Program {
             let end = if root < inputs { start } else { root + 1 };
             let actions = self.actions.get(start..end)?;
             if *wanted.get(i)? {
-                for (j, slope) in self.row_slopes(actions, start, root, lower, upper)? {
+                let input =
+                    |j: usize| Some(Range::number(lower[j])?.hull(Range::number(upper[j])?));
+                for (j, slope) in self.row_slopes(actions, start, root, inputs, &input)?.1 {
                     // A column outside the pattern has no slope anywhere.
                     result[*place.get(&(i, j))?] = slope.ends()?;
                 }
@@ -74,29 +76,17 @@ impl Program {
         Some(result)
     }
 
-    /// Exact 448-bit interval slopes at a single point for the rows wanted,
-    /// keeping `Range` precision before any rounding to binary64.
-    pub(crate) fn point_row_slopes(
-        &self,
-        x: &[f64],
-        wanted: &[bool],
-    ) -> Vec<Option<BTreeMap<usize, Range>>> {
-        let inputs = x.len();
-        let mut out = Vec::with_capacity(self.topology.roots.len());
-        let mut start = inputs;
-        for (i, &root) in self.topology.roots.iter().enumerate() {
-            let end = if root < inputs { start } else { root + 1 };
-            let slopes = if wanted.get(i).copied().unwrap_or(false) {
-                self.actions
-                    .get(start..end)
-                    .and_then(|actions| self.row_slopes(actions, start, root, x, x))
-            } else {
-                None
-            };
-            out.push(slopes);
-            start = end;
-        }
-        out
+    /// The value of row i and its slopes where the columns have these values,
+    /// without rounding to floats on the way.
+    pub(crate) fn row_at(&self, i: usize, at: &[Range]) -> Option<(Range, BTreeMap<usize, Range>)> {
+        let (inputs, root) = (at.len(), *self.topology.roots.get(i)?);
+        let before = self.topology.roots[..i]
+            .iter()
+            .rev()
+            .find(|&&r| r >= inputs);
+        let start = before.map_or(inputs, |&r| r + 1);
+        let actions = self.actions.get(start..(root + 1).max(start))?;
+        self.row_slopes(actions, start, root, inputs, &|j| at[j].scale(1.))
     }
 
     fn row_slopes(
@@ -104,11 +94,10 @@ impl Program {
         actions: &[Action],
         start: usize,
         root: usize,
-        lower: &[f64],
-        upper: &[f64],
-    ) -> Option<BTreeMap<usize, Range>> {
+        inputs: usize,
+        input: &dyn Fn(usize) -> Option<Range>,
+    ) -> Option<(Range, BTreeMap<usize, Range>)> {
         let mut values: BTreeMap<usize, Range> = BTreeMap::new();
-        let input = |j: usize| Some(Range::number(lower[j])?.hull(Range::number(upper[j])?));
         for (k, action) in actions.iter().enumerate() {
             let own;
             let needed = match *action {
@@ -120,7 +109,7 @@ impl Program {
                 _ => &[],
             };
             for &(j, _) in needed {
-                if j < lower.len() && !values.contains_key(&j) {
+                if j < inputs && !values.contains_key(&j) {
                     values.insert(j, input(j)?);
                 }
             }
@@ -175,7 +164,8 @@ impl Program {
                 _ => {}
             }
         }
-        Some(slopes)
+        let value = values.remove(&root).or_else(|| input(root))?;
+        Some((value, slopes))
     }
 }
 
