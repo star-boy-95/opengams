@@ -446,26 +446,41 @@ fn range_at(p: &Problem, r: &Row, y: &[f64], d: &[f64]) -> Option<[f64; 2]> {
     enclosure::original(&steps, y)
 }
 
-/// The problem without the equations that only report a value, and the point in it.
-///
-/// Such an equation defines a free column that is not the objective and is in no other
-/// row, with a constant slope that is not zero. Whatever the other columns do, that
-/// column follows, so the equation limits nothing else. Once it is gone, a column it
-/// used may become such a value in turn: a chain of reports goes row by row. A row with
-/// the objective column stays while it is the last row of that column, and so does
-/// every row of a model with `ifthen` branches.
-///
-/// Leaving out rows can only widen the problem. The point has held all rows of the
-/// original, so a local minimum of the wider problem is one of the original too.
-fn without_reports(p: &Problem, x: &[f64]) -> Option<(Problem, Vec<f64>)> {
+/// Whether a row has a value for all arguments. Divisors and exponents must be numbers.
+fn defined_everywhere(ops: &[Step]) -> bool {
+    let mut parts: Vec<Option<f64>> = Vec::new();
+    for &step in ops {
+        let part = match step {
+            Step::Number(v) if v.is_finite() => Some(v),
+            Step::Column(_) => None,
+            Step::Neg => parts.pop().flatten().map(|v| -v),
+            Step::Function("sqr" | "exp" | "sin" | "cos") => parts.pop().and(None),
+            Step::Binary(op) => match (op, parts.pop().flatten(), parts.pop()) {
+                (Op::Add | Op::Sub | Op::Mul, ..) => None,
+                (Op::Div, Some(b), _) if b != 0. => None,
+                (Op::Pow, Some(b), _) if b >= 0. && b.fract() == 0. => None,
+                _ => return false,
+            },
+            _ => return false,
+        };
+        parts.push(part);
+    }
+    true
+}
+
+/// The problem without the equations that only report a value: they have a value
+/// everywhere and define a free column, not the objective, that is in no other row, with a
+/// constant slope. That column is held where it is, and a column of the row may become such
+/// a value in turn. The last row of the objective column stays, as do all rows of a model
+/// with `ifthen` branches. Leaving out rows only widens the problem.
+fn without_reports(p: &Problem, x: &[f64]) -> Option<Problem> {
     let (n, m) = (p.cols.len(), p.rows.len());
     if !p.branches.is_empty() {
         return None;
     }
-    let binds = |i: usize| p.rows[i].sense != "n";
-    let mut cols: Vec<Vec<usize>> = Vec::with_capacity(m);
+    let mut cols: Vec<Vec<usize>> = vec![Vec::new(); m];
     let mut rows: Vec<Vec<usize>> = vec![Vec::new(); n];
-    for (i, r) in p.rows.iter().enumerate() {
+    for (i, r) in p.rows.iter().enumerate().filter(|(_, r)| r.sense != "n") {
         let written = r
             .expression
             .iter()
@@ -474,87 +489,55 @@ fn without_reports(p: &Problem, x: &[f64]) -> Option<(Problem, Vec<f64>)> {
                 Step::Column(j) => Some(*j),
                 _ => None,
             });
-        let mut own: Vec<usize> = r.columns().chain(written).collect();
-        own.sort_unstable();
-        own.dedup();
-        if binds(i) {
-            for &j in &own {
-                rows[j].push(i);
-            }
+        cols[i] = r.columns().chain(written).collect();
+        cols[i].sort_unstable();
+        cols[i].dedup();
+        for &j in &cols[i] {
+            rows[j].push(i);
         }
-        cols.push(own);
     }
-    let slope = |ops: &[Step], j: usize| {
-        crate::auglag::objective::linear_term(ops, j).filter(|c| c.is_finite() && c.abs() > 1e-12)
-    };
-    let follows = |i: usize, j: usize| {
-        let r = &p.rows[i];
-        let used = match &r.affine {
-            Some(a) => a.terms.get(&j).copied().filter(|c| c.abs() > 1e-12),
-            None => slope(&r.folded, j),
-        };
-        r.sense == "e" && used.is_some() && slope(&r.expression, j).is_some()
-    };
-    let free = |j: usize| {
-        let v = &p.cols[j];
-        j != 0 && v.lo == f64::NEG_INFINITY && v.up == f64::INFINITY
-    };
     let mut count: Vec<usize> = rows.iter().map(Vec::len).collect();
-    let (mut report, mut gone) = (vec![false; m], vec![false; n]);
-    let mut next: Vec<usize> = (0..n).filter(|&j| count[j] == 1).collect();
+    let objective: Vec<bool> = cols.iter().map(|c| c.contains(&0)).collect();
+    // Each look reads the whole row, so a row gets only a few.
+    let mut looks = vec![0_u8; m];
+    let mut report = vec![false; m];
+    let mut held = p.cols.clone();
+    let mut next: Vec<usize> = (1..n).filter(|&j| count[j] == 1).collect();
     while let Some(j) = next.pop() {
-        if gone[j] || count[j] != 1 || !free(j) {
+        let v = &p.cols[j];
+        if count[j] != 1 || v.lo != f64::NEG_INFINITY || v.up != f64::INFINITY {
             continue;
         }
         let Some(&i) = rows[j].iter().find(|&&i| !report[i]) else {
             continue;
         };
-        if !follows(i, j) || cols[i].contains(&0) && count[0] < 2 {
+        if p.rows[i].sense != "e" || objective[i] && count[0] < 2 || looks[i] >= 4 {
             continue;
         }
-        (report[i], gone[j]) = (true, true);
+        looks[i] += 1;
+        let written = &p.rows[i].expression;
+        let slope = crate::auglag::objective::linear_term(written, j);
+        if !slope.is_some_and(|c| c.is_finite() && c.abs() > 1e-12) || !defined_everywhere(written)
+        {
+            continue;
+        }
+        report[i] = true;
+        (held[j].lo, held[j].up) = (x[j], x[j]);
         for &k in &cols[i] {
             count[k] -= 1;
-            if count[k] == 1 {
+            if k != 0 && count[k] == 1 {
                 next.push(k);
             }
         }
     }
-    if !gone.contains(&true) {
-        return None;
-    }
-    let mut place = vec![None; n];
-    let (mut kept, mut y) = (Vec::new(), Vec::new());
-    for j in (0..n).filter(|&j| !gone[j]) {
-        place[j] = Some(kept.len());
-        kept.push(p.cols[j].clone());
-        y.push(x[j]);
-    }
-    // Free rows bind nothing, and may name a column that is gone.
-    let mut left = Vec::new();
-    for (i, r) in p.rows.iter().enumerate() {
-        if report[i] || !binds(i) {
-            continue;
-        }
-        let mut r = r.clone();
-        if let Some(a) = &mut r.affine {
-            a.remap(&place);
-        }
-        for step in r.expression.iter_mut().chain(&mut r.folded) {
-            if let Step::Column(j) = step {
-                *j = place[*j]?;
-            }
-        }
-        left.push(r);
-    }
-    let reduced = Problem {
-        cols: kept,
-        rows: left,
+    let left = p.rows.iter().zip(&report).filter(|(_, gone)| !**gone);
+    report.contains(&true).then(|| Problem {
+        cols: held,
+        rows: left.map(|(r, _)| r.clone()).collect(),
         options: p.options.clone(),
         omitted: p.omitted.clone(),
         ..Problem::default()
-    };
-    Some((reduced, y))
+    })
 }
 
 /// For each free column that only one row has, the number of that row among those that
@@ -918,32 +901,44 @@ struct TangentSpace {
 /// one that runs out of time, keeps the verdict of the first look.
 pub(crate) fn certify(p: &Problem, s: &Solve, x: &[f64]) -> CertVerdict {
     let started = Instant::now();
-    // A value that is only reported has its own scale and slopes, which are those of no
-    // direction of the problem. A point of a model with such values is judged twice,
-    // with and without them, and the second judgement can only withdraw the first.
-    let Some((q, y)) = without_reports(p, x) else {
-        return judge(p, s, x, true, started);
-    };
-    let full = judge(p, s, x, false, started);
-    if matches!(full, CertVerdict::Certified(_)) {
-        // All rows hold.
-        let bare = judge(&q, s, &y, true, started);
-        if !matches!(bare, CertVerdict::Certified(_)) {
-            return bare;
-        }
+    // The column of a proven fall beside a point that is confirmed, see `falls_on`.
+    let tail = Cell::new(None);
+    let mut found = judge(p, s, x, &tail, started);
+    if !matches!(found, CertVerdict::Certified(_)) {
+        return found;
     }
-    full
+    // All rows hold. Reported values have their own scale and slopes: a second judgement
+    // without them can only withdraw the first.
+    let reduced = without_reports(p, x);
+    if let Some(q) = &reduced {
+        tail.set(None);
+        found = judge(q, s, x, &tail, started);
+    }
+    match tail.get() {
+        Some(j) if matches!(found, CertVerdict::Certified(_)) => {
+            CertVerdict::FeasibleNonoptimal(RejectReason::DualStationarity(format!(
+                "the objective keeps falling along {}",
+                p.cols[j].name
+            )))
+        }
+        _ => found,
+    }
 }
 
-/// `tails`: also refuse a point from which a slope keeps its sign, see `falls_on`.
-fn judge(p: &Problem, s: &Solve, x: &[f64], tails: bool, started: Instant) -> CertVerdict {
+fn judge(
+    p: &Problem,
+    s: &Solve,
+    x: &[f64],
+    tail: &Cell<Option<usize>>,
+    started: Instant,
+) -> CertVerdict {
     let late = |work: usize| work > FACTOR_WORK_LIMIT || out_of_time(p, started);
-    let first = certify_inner(p, s, x, true, false, tails, started);
+    let first = certify_inner(p, s, x, true, false, tail, started);
     if matches!(
         first,
         CertVerdict::FeasibleNonoptimal(_) | CertVerdict::Infeasible(_)
     ) {
-        let second = certify_inner(p, s, x, true, true, tails, started);
+        let second = certify_inner(p, s, x, true, true, tail, started);
         if matches!(second, CertVerdict::Certified(_)) && feasible_beside(p, x, &late) {
             return second;
         }
@@ -961,7 +956,7 @@ fn certify_inner(
     x: &[f64],
     allow_kink_branches: bool,
     again: bool,
-    tails: bool,
+    tail: &Cell<Option<usize>>,
     started: Instant,
 ) -> CertVerdict {
     let budget_reason: Cell<Option<&'static str>> = Cell::new(None);
@@ -1084,7 +1079,7 @@ fn certify_inner(
             let mut unfinished: Option<&'static str> = None;
             let mut failed = false;
             for b in &branches {
-                match certify_inner(b, s, x, false, false, tails, started) {
+                match certify_inner(b, s, x, false, false, tail, started) {
                     CertVerdict::Certified(_) => {}
                     CertVerdict::BudgetUnfinished(why) => {
                         unfinished.get_or_insert(why);
@@ -1182,17 +1177,10 @@ fn certify_inner(
         &budget_reason,
     ) {
         Ok(None) => {
-            let tail = (tails && !graph.quadratic())
-                .then(|| ctx.falls_on(&mut graph, &dual, &grad, &unsettled, h_at_x.as_deref()));
-            match tail.flatten() {
-                Some(j) => {
-                    CertVerdict::FeasibleNonoptimal(RejectReason::DualStationarity(format!(
-                        "slope of {} does not turn beyond its Newton step",
-                        p.cols[j].name
-                    )))
-                }
-                None => CertVerdict::Certified(Certified(())),
+            if !graph.quadratic() {
+                tail.set(ctx.falls_on(&mut graph, &dual, &grad, &unsettled, h_at_x.as_deref()));
             }
+            CertVerdict::Certified(Certified(()))
         }
         Ok(Some(why)) => CertVerdict::BudgetUnfinished(why),
         Err(reason) => {
@@ -2595,10 +2583,8 @@ impl<'a> Ctx<'a> {
         None
     }
 
-    /// A column along whose slope there is no minimum close by. At a minimum, far beyond
-    /// the Newton step of one column the slope points back. On a tail such as `exp(-x)`
-    /// it keeps its sign however far the step goes, while gradient, curvature and the
-    /// change of the objective all vanish together.
+    /// A column that only the objective's row has, along which the objective provably falls
+    /// far beyond its Newton step, as on a tail such as `exp(-x)`.
     fn falls_on(
         &self,
         graph: &mut Program,
@@ -2607,25 +2593,39 @@ impl<'a> Ctx<'a> {
         unsettled: &[usize],
         h: Option<&[f64]>,
     ) -> Option<usize> {
-        let h = h?;
+        let (row, h) = (self.own_obj?.0, h?);
+        if !self.p.branches.is_empty() {
+            return None;
+        }
+        let mut alone = vec![true; self.x.len()];
+        for &[i, j] in &self.jac_pat {
+            alone[j as usize] &= i as usize == row;
+        }
         let mut curvature = vec![0.; self.x.len()];
         for (&[i, j], &v) in self.hess_pat.iter().zip(h) {
             if i == j {
                 curvature[i as usize] += v;
             }
         }
-        // A tail shows in any of its columns; a few are enough and bound the work.
-        let curved = unsettled.iter().filter(|&&j| curvature[j] > 0.);
-        curved.take(64).copied().find(|&j| {
-            let step = -grad[j] / curvature[j];
-            let mut y = self.x.to_vec();
-            y[j] += 64. * step;
-            let column = &self.p.cols[j];
-            if y[j] == self.x[j] || !(y[j] >= column.lo && y[j] <= column.up) {
+        let wanted: Vec<bool> = (0..self.constrained.len()).map(|i| i == row).collect();
+        let (mut lower, mut upper) = (self.x.to_vec(), self.x.to_vec());
+        // A few columns are enough and bound the work.
+        let curved = unsettled.iter().filter(|&&j| alone[j] && curvature[j] > 0.);
+        curved.take(8).copied().find(|&j| {
+            let (x, column) = (self.x[j], &self.p.cols[j]);
+            let far = x - 64. * grad[j] / curvature[j];
+            if far == x || !(far >= column.lo && far <= column.up) {
                 return false;
             }
-            self.lagrangian_grad(graph, &y, &dual.lambda, dual)
-                .is_some_and(|g| g[j] == 0. || (g[j] > 0.) != (step > 0.))
+            (lower[j], upper[j]) = (x.min(far), x.max(far));
+            let slopes = graph.slope_bounds(&lower, &upper, &wanted);
+            (lower[j], upper[j]) = (x, x);
+            slopes.is_some_and(|slopes| {
+                self.jac_pat.iter().zip(slopes).any(|(&[i, k], ends)| {
+                    let same = |v: f64| v * dual.lambda[row] * grad[j].signum() > 0.;
+                    i as usize == row && k as usize == j && ends.into_iter().all(same)
+                })
+            })
         })
     }
 
@@ -5056,7 +5056,7 @@ mod tests {
                         _ => cost * side * (top - gap),
                     })
                     .collect();
-                let main = certify_inner(&p, &s, &x, true, false, false, Instant::now());
+                let main = certify_inner(&p, &s, &x, true, false, &Cell::new(None), Instant::now());
                 let case = format!("{top:e} {gap:e} {need:e} {side} {cost} {maximize}");
                 assert!(!matches!(main, CertVerdict::Certified(_)), "{case}");
                 assert_eq!(feasible_beside(&p, &x, &|_| false), right, "{case}");
@@ -5396,12 +5396,9 @@ mod tests {
                 matches!(found, CertVerdict::Certified(_)),
                 "{scale:e}: {found:?}"
             );
-            let reduced = without_reports(&p, &x).unwrap().0;
-            assert_eq!(
-                (reduced.cols.len(), reduced.rows.len()),
-                (3, 1),
-                "{scale:e}"
-            );
+            let reduced = without_reports(&p, &x).unwrap();
+            let held = reduced.cols.iter().filter(|c| c.lo == c.up).count();
+            assert_eq!((held, reduced.rows.len()), (3, 1), "{scale:e}");
             x[at(&p, "y3")] += 1f64.max(1e-3 * y2.abs());
             let found = certify(&p, &s, &x);
             assert!(

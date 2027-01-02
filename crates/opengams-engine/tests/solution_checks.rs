@@ -680,3 +680,46 @@ fn report_equations_do_not_hide_missing_minima() {
         }
     }
 }
+
+#[test]
+fn report_rule_and_tail_rule_only_withdraw_what_is_proven() {
+    if !opengams_native::nonlinear::available() || !opengams_native::precise::available() {
+        return;
+    }
+    // Strictly convex or with a proven global minimum: the columns are tied by rows, so no
+    // column may move alone.
+    let minima = [
+        "variables z, x, y, c; equations o, link, cost;
+         o.. z =e= sqr(y - 40) + exp(-x) + c; link.. x =e= y; cost.. c =e= 2*y;
+         model m /all/; solve m using nlp min z;",
+        "variables z, x, y, cost, dev; equations o, edev, ecost, link; o.. z =e= dev + cost;
+         edev.. dev =e= 0.5*sqr(y - 400) + 30*exp(-x/10); ecost.. cost =e= y;
+         link.. x =e= 1.5*y; y.l = 200; x.l = 300; model m /all/; solve m using nlp min z;",
+        "positive variables x, y, c; variable z; equations o, link, cost;
+         o.. z =e= sqr(y - 1000) + 100/(1+exp(x/10)) + c; link.. x =e= y; cost.. c =e= 2*y;
+         x.up = 5000; y.up = 5000; model m /all/; solve m using nlp min z;",
+        "option nlp=auglag; variables z,x,y; equations e0,e1; x.l=3;
+         e0.. z =e= exp(-x)+sqr(y-1); e1.. x-y =e= 20; model m/all/; solve m using nlp min z;",
+        "option dnlp=auglag; variables z,x,y,w; equations e0,e1,e2; x.l=3;
+         e0.. z =e= sqr(y-1)+1e-8*sqr(max(0,w)); e1.. y =e= x; e2.. w =e= x-1;
+         model m/all/; solve m using dnlp min z;",
+        "variables x,y,z; equations f,g; x.l=1; y.l=1; z.l=1;
+         f.. z =e= 1 + 1e-24*sqr(sin(7e6*(1e8*log(exp(1e-8*x))-1))) + sqr(y-1); g.. x =e= y;
+         model m /all/; solve m using nlp min z;",
+        // The second row is defined at x = 0 only, so it limits x and is no report.
+        "option nlp=auglag; variables x,y,z; equations o,r;
+         o.. z =e= 1 + power(x,3); r.. y =e= x**2.5 + (-x)**2.5;
+         model m /all/; solve m using nlp min z;",
+    ];
+    for src in minima {
+        let s = run_nlp(src);
+        assert_eq!(s["model_status"], 2, "{src}: {s}");
+    }
+    // No minimum, and many free columns: looking for reports must not use up the time.
+    let s = run_nlp(
+        "option reslim=3, nlp=ipopt; set i /1*30000/; variables z,x(i),a; equation o;
+         o.. z =e= sum(i,sqr(x(i))+sqr(x(i))+sqr(x(i))) + exp(-a-60);
+         model m /all/; solve m using nlp min z;",
+    );
+    assert!(!matches!(s["model_status"].as_i64(), Some(1 | 2)), "{s}");
+}
