@@ -68,7 +68,6 @@ let workerGen = 0, runSeq = 0, busy = false;
 let baselineRun = null, discoveredForFingerprint = null;
 const resultUrls = [];
 const compareUrls = [];
-let progressEvents = [];
 
 function show(tag, text, parent = resultsEl) {
   const node = document.createElement(tag);
@@ -157,10 +156,20 @@ function resultTable(label, headings, parent = resultsEl, captionText = '') {
 
 function solutionTable(parent, label, kind, price, items, levels, prices, total) {
   const tbody = resultTable(label, [kind, 'Level', price], parent);
+  // Bars of the variable levels by size, as in Studio. The number says it all
+  // to a screen reader.
+  const largest = kind === 'Variable' && items.length > 1
+    ? Math.max(0, ...levels.map(Math.abs).filter(Number.isFinite)) : 0;
   items.forEach(([name, keys], i) => {
     const row = show('tr', '', tbody);
     show('td', keys.length ? name + '(' + keys.join(', ') + ')' : name, row);
-    show('td', levels[i] ?? '', row);
+    const level = show('td', levels[i] ?? '', row);
+    if (largest > 0 && typeof levels[i] === 'number') {
+      const bar = show('meter', '', level);
+      bar.max = largest;
+      bar.value = Math.abs(levels[i]);
+      bar.setAttribute('aria-hidden', 'true');
+    }
     show('td', prices[i] ?? '', row);
   });
   if (total > items.length) show('p', 'First 500 rows shown. Download for all rows.', parent);
@@ -198,53 +207,101 @@ tablist.addEventListener('keydown', event => {
 });
 
 // --- Progress view ---
-function renderProgressLog() {
+// Rows are added while a run goes on. Existing rows stay in place, so keyboard
+// focus and screen readers keep their position in the tables.
+const PROGRESS_ROWS = 500;
+const SOLVE_HEADINGS = ['Scenario', 'Solve', 'Model', 'Type', 'Solver', 'Status', 'Max infeasibility', 'Objective', 'Vars', 'Eqs', 'Elapsed (ms)', 'Page check'];
+let solveRows = [], solveCount = 0, solveView = null, timelineView = null;
+
+function progressSection(title, label, headings, before = null) {
+  const section = show('div', '', progressLogEl);
+  progressLogEl.insertBefore(section, before);
+  const heading = show('h3', title, section);
+  const body = resultTable(label, headings, section);
+  const note = show('p', '', section);
+  note.hidden = true;
+  return {section, heading, body, note, region: body.closest('.table-scroll')};
+}
+
+function resetProgress() {
+  solveRows = [];
+  solveCount = 0;
+  solveView = timelineView = null;
   progressLogEl.replaceChildren();
-  if (!progressEvents.length) {
-    const empty = show('p', 'Structured Web Worker lifecycle phases and post-execution solve summaries appear here when a model runs.', progressLogEl);
-    empty.className = 'hint';
-    return;
+  const empty = show('p', 'Each solve appears here as it ends, with the lifecycle phases of the Web Worker.', progressLogEl);
+  empty.className = 'hint';
+}
+
+function appendRow(view, values) {
+  const atEnd = view.region.scrollTop + view.region.clientHeight >= view.region.scrollHeight - 4;
+  const row = show('tr', '', view.body);
+  for (const value of values) show('td', value, row);
+  while (view.body.rows.length > PROGRESS_ROWS) {
+    view.body.rows[0].remove();
+    view.note.textContent = 'The last ' + PROGRESS_ROWS + ' rows are shown.';
+    view.note.hidden = false;
   }
-  const solves = progressEvents.filter(e => e.phase === 'solve');
-  if (solves.length) {
-    show('h3', `Solve summary (${solves.length})`, progressLogEl);
-    const tbody = resultTable('Worker solve summary', ['Scenario', 'Solve', 'Model', 'Type', 'Solver', 'Status', 'Objective', 'Vars', 'Eqs', 'Elapsed (ms)'], progressLogEl);
-    for (const s of solves) {
-      const row = show('tr', '', tbody);
-      show('td', s.scenario || 'Run', row);
-      show('td', `${s.index}/${s.total}`, row);
-      show('td', s.model, row);
-      show('td', String(s.modelType || '').toUpperCase(), row);
-      show('td', s.solver || '—', row);
-      show('td', `M${s.model_status} / S${s.solve_status}`, row);
-      show('td', fmtCell(s.objective), row);
-      show('td', String(s.cols ?? '—'), row);
-      show('td', String(s.rows ?? '—'), row);
-      show('td', String(s.elapsedMs ?? 0), row);
+  if (atEnd) view.region.scrollTop = view.region.scrollHeight;
+  return row;
+}
+
+function titleSolves() {
+  if (solveView) solveView.heading.textContent = `Solve summary (${solveCount})`;
+}
+
+function addSolve(ev) {
+  if (!solveView) solveView = progressSection('', 'Worker solve summary', SOLVE_HEADINGS, timelineView?.section);
+  const row = appendRow(solveView, [
+    ev.scenario || 'Run', String(ev.index), ev.model, String(ev.modelType || '').toUpperCase(), ev.solver || '—',
+    `M${ev.model_status} / S${ev.solve_status}`, fmtCell(ev.max_infeasibility), '—',
+    String(ev.cols ?? '—'), String(ev.rows ?? '—'), String(ev.elapsedMs ?? 0), 'Pending'
+  ]);
+  solveRows.push({row, scenario: ev.scenario || '', index: ev.index, objective: ev.objective, pending: true});
+  if (solveRows.length > PROGRESS_ROWS) solveRows.shift();
+  solveCount += 1;
+  titleSolves();
+}
+
+// HiGHS starts the model again, so the solves heard so far will come again.
+function dropSolves(scenario) {
+  let dropped = 0;
+  solveRows = solveRows.filter(entry => {
+    if (!entry.pending || entry.scenario !== scenario) return true;
+    entry.row.remove();
+    dropped = Math.max(dropped, entry.index);
+    return false;
+  });
+  // Rows beyond the limit of the table are counted too.
+  solveCount -= dropped;
+  titleSolves();
+}
+
+// An objective is shown only after the run has passed the checks of the page.
+function settleSolves(accepted) {
+  const total = solveRows.reduce((n, entry) => entry.pending ? Math.max(n, entry.index) : n, 0);
+  for (const entry of solveRows) {
+    if (!entry.pending) continue;
+    entry.pending = false;
+    const cells = entry.row.cells;
+    if (accepted) {
+      cells[1].textContent = `${entry.index}/${total}`;
+      cells[7].textContent = fmtCell(entry.objective);
     }
-  }
-  show('h3', 'Worker phase timeline', progressLogEl);
-  const tbody = resultTable('Worker phase timeline', ['Elapsed (ms)', 'Scenario', 'Phase', 'Detail'], progressLogEl);
-  for (const ev of progressEvents) {
-    const row = show('tr', '', tbody);
-    show('td', String(ev.elapsedMs ?? 0), row);
-    show('td', ev.scenario || 'Run', row);
-    show('td', ev.phase, row);
-    show('td', ev.message || '', row);
+    cells[11].textContent = accepted ? 'Accepted' : 'Not accepted';
   }
 }
 
 function recordProgress(ev, stepIndex = 0, stepCount = 1) {
-  progressEvents.push(ev);
+  if (!timelineView) progressLogEl.replaceChildren();
+  if (ev.phase === 'solver-load') dropSolves(ev.scenario || '');
+  if (ev.phase === 'solve') addSolve(ev);
+  if (!timelineView) timelineView = progressSection('Worker phase timeline', 'Worker phase timeline', ['Elapsed (ms)', 'Scenario', 'Phase', 'Detail']);
+  appendRow(timelineView, [String(ev.elapsedMs ?? 0), ev.scenario || 'Run', ev.phase, ev.message || '']);
   progressTextEl.textContent = (ev.scenario ? ev.scenario + ': ' : '') + (ev.message || ev.phase);
-  const phaseFraction = {init: 0.1, 'solver-load': 0.25, execute: 0.45, validate: 0.7, solve: 0.85, export: 0.95}[ev.phase] ?? 0.5;
-  let frac = phaseFraction;
-  if (ev.phase === 'solve' && ev.total > 0) {
-    frac = 0.6 + 0.3 * (ev.index / ev.total);
-  }
+  // The number of solves is not known while the program runs.
+  const frac = {init: 0.1, 'solver-load': 0.25, execute: 0.45, solve: 0.45, validate: 0.85, export: 0.95}[ev.phase] ?? 0.5;
   progressBarEl.value = Math.min(100, Math.round(((stepIndex + frac) / stepCount) * 100));
   progressBarEl.hidden = false;
-  renderProgressLog();
 }
 
 // --- Parameter shock inputs & auto-discovered parameters ---
@@ -628,11 +685,12 @@ function spawnWorker() {
     };
     current.addEventListener('message', onMessage);
     current.addEventListener('error', onError);
-    current.postMessage({type: 'ping'});
+    current.postMessage({type: 'ping', preload: !navigator.serviceWorker.controller});
   });
 }
 
 async function finish(message, {respawn = false} = {}) {
+  settleSolves(false);
   runSeq += 1;
   busy = false;
   clearTimeout(timeout);
@@ -665,8 +723,7 @@ stopBtn.onclick = () => {
   if (!busy) return;
   resultsEl.replaceChildren();
   clearComparison();
-  progressEvents = [];
-  renderProgressLog();
+  resetProgress();
   finish('Stopped', {respawn: true});
 };
 
@@ -768,6 +825,7 @@ function runWorkerJob(activeId, job, stepIndex, stepCount) {
       }
       current.removeEventListener('message', onMessage);
       current.removeEventListener('error', onError);
+      settleSolves(!data.result?.error && !data.result?.unsupported);
       resolve(data);
     };
     const onError = () => {
@@ -798,8 +856,7 @@ async function executeRun({compare = false} = {}) {
   resultsEl.replaceChildren();
   resultUrls.splice(0).forEach(url => URL.revokeObjectURL(url));
   clearComparison();
-  progressEvents = [];
-  renderProgressLog();
+  resetProgress();
 
   const program = sourceEl.value;
   const entry = mainSelect.value;

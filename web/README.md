@@ -13,6 +13,10 @@ npm test
 npm run benchmark
 ```
 
+The benchmark writes `bench-results/benchmark.md` and `.json`. See
+[the measurements](../docs/BROWSER_WASM.md#measurements) for what it
+measures and the limits that it sets on Windows.
+
 The test uses /usr/bin/chromium or the executable in CHROMIUM and a temporary
 loopback HTTP listener. It loads the site once, takes the context offline,
 shuts down the listener, reloads and exercises the page. No browser
@@ -71,10 +75,15 @@ Click **Run baseline vs shocked** to run the unshocked baseline and shocked scen
 sequentially inside the Web Worker, inspect side-by-side primal (`.l`) and dual (`.m`)
 delta tables in the **Scenario comparison** tab (first 500 rows shown in the page),
 and export the full untruncated `comparison.csv` locally as a `Blob` download with
-zero network requests. Lifecycle phases (`init`, `solver-load`, `execute`, `validate`,
-`export`) stream live from the Web Worker while per-solve summary rows (model, solver,
-status, objective, and problem size) are emitted during post-execution verification
-after synchronous `execute()` returns.
+zero network requests.
+
+The **Worker progress** tab gets a row for each solve as it ends, while the program
+runs: model, solver, status codes, the largest violation of a bound or equation, and
+size. A row is `Pending` until the page has checked the whole run. Only then does it
+show the objective. The table keeps the last 500 rows. If a model needs HiGHS, it
+starts again and its rows are listed anew. `progress.mjs` tests this, and that no
+run makes a network request, with and without the offline copy. The browser may
+still ask the server for a new `sw.js` on its own while it is online.
 
 ## Results
 
@@ -118,8 +127,8 @@ sends the page a bounded preview per table. GDX needs additional memory
 and may cause large jobs to reach the limit. The Rust memory ceiling is 512 MiB on demand. HiGHS, JS and the browser have their
 own allocations. Large jobs can still exhaust memory.
 
-The service worker caches HiGHS for offline use. The worker only loads it
-when the engine calls HiGHS, then restarts the isolated job with the solver.
+The service worker caches HiGHS for offline use. The worker loads it when
+the engine calls HiGHS (at the start if there is no offline copy), then restarts the isolated job with the solver.
 The worker uses the same HiGHS C ABI as the engine. A bridge copies column bounds and CSR
 arrays into a separate Wasm heap and returns primal and dual vectors to
 Rust for checking. Keep the pinned HiGHS version and the declarations in

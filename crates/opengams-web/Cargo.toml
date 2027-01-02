@@ -14,3 +14,6 @@ serde_json = "1"
 
 [features]
 solvers = ["opengams-engine/native"]
+# Report each solve to the page while the program runs. The host must then
+# provide the import env.og_solved.
+progress = []

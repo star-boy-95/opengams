@@ -97,13 +97,19 @@ impl Solution {
             return Some((0., 0., 0.));
         }
         let (mut count, mut total, mut worst) = (0., 0., 0f64);
-        let mut add = |amount: f64| {
+        self.amounts(p, |amount| {
             if amount > 1e-6 {
                 count += 1.;
                 total += amount;
                 worst = worst.max(amount);
             }
-        };
+        })?;
+        Some((count, total, worst))
+    }
+
+    /// How far each column is outside its bounds and each equation is off.
+    /// A value of zero or less means that it holds.
+    fn amounts(&self, p: &Problem, mut add: impl FnMut(f64)) -> Option<()> {
         for (v, &x) in p.cols.iter().zip(&self.primal) {
             add((v.lo - x).max(x - v.up));
         }
@@ -118,7 +124,25 @@ impl Solution {
                 _ => residual.abs(),
             });
         }
-        Some((count, total, worst))
+        Some(())
+    }
+
+    /// What a host shows of a solve while the program goes on. The largest
+    /// violation is computed here, also for a solve that claims an optimum.
+    /// A complementarity problem need not meet its equations, so it has none.
+    fn summary(&self, s: &Solve, p: &Problem) -> Value {
+        let complete = self.primal.len() == p.cols.len()
+            && !self.primal.is_empty()
+            && self.primal.iter().all(|v| v.is_finite());
+        let mut worst = 0f64;
+        let infeasibility = (complete && s.kind != "mcp")
+            .then(|| self.amounts(p, |amount| worst = worst.max(amount)))
+            .flatten()
+            .map(|()| worst);
+        json!({"model":s.name,"type":s.kind,"solver":self.solver,
+            "model_status":self.model_status,"solve_status":self.solve_status,
+            "objective":self.objective.map(number),"rows":p.rows.len(),"cols":p.cols.len(),
+            "max_infeasibility":infeasibility})
     }
 
     /// The rows that do not hold as they are written, because their column
@@ -496,6 +520,9 @@ impl Runtime<'_> {
                 )
             };
             self.list_solve(s, p, result, elapsed, &solver, &message);
+        }
+        if let Some(progress) = &self.options.progress {
+            progress.solved(&result.summary(s, p));
         }
         self.keep_solve(record);
         self.save_point(s, p, sequence)

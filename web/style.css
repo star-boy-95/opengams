@@ -100,6 +100,8 @@ button.tab[aria-selected="true"] {
 .tabpanel[hidden] { display: none }
 .table-scroll { max-height: 24rem; overflow: auto; margin-bottom: .8rem }
 .table-scroll table { min-width: 18rem }
+#progressLog th, #progressLog td { overflow-wrap: normal }
+td meter { width: 5rem; margin-left: .6rem; vertical-align: middle }
 .alert-error {
   padding: .7rem .9rem; border-radius: .3rem;
   background: #fdf2f2; border: 1px solid #b42318; color: #7a1c15; font-weight: 600;

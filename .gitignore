@@ -18,3 +18,4 @@ venv/
 .DS_Store
 .serena/
 /target/
+/web/bench-results/
