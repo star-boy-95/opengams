@@ -298,6 +298,7 @@ mod tests {
             strict: true,
             tolerance: Q::zero(),
             excess: Q::zero(),
+            unit: None,
             small_problem: true,
         };
         let mut points = Vec::new();
@@ -350,6 +351,7 @@ mod tests {
             strict: true,
             tolerance: Q::zero(),
             excess: Q::zero(),
+            unit: None,
             small_problem: true,
         };
         let mut p = Problem::default();
@@ -410,6 +412,7 @@ mod tests {
             strict: true,
             tolerance: Q::zero(),
             excess: Q::zero(),
+            unit: None,
             small_problem: true,
         };
         for i in [-3, -2, -1] {
