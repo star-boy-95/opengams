@@ -12,10 +12,10 @@
 
 use super::{Column, Problem, Row};
 use crate::algebra::{self, Reduction, Step};
-use crate::ast::{Key, Solve};
+use crate::ast::{Expr, Id, Key, Solve};
 use crate::fields::{LEVEL, LOWER, UPPER};
 use crate::runtime::Runtime;
-use std::cell::{Cell, RefCell};
+use std::cell::RefCell;
 use std::collections::{BTreeMap, HashMap};
 
 const MAX_CACHED_MODELS: usize = 8;
@@ -37,38 +37,6 @@ pub(super) enum SlotSource {
         name: String,
         key: Key,
     },
-}
-
-impl SlotSource {
-    /// The value for this solve, or `None` if it needs another structure.
-    fn value(&self, rt: &Runtime<'_>) -> Option<f64> {
-        let (v, was_zero) = match self {
-            Self::Param {
-                name,
-                key,
-                was_zero,
-            } => (rt.params.get(name)?.get(key), was_zero),
-            Self::VarField {
-                name,
-                field,
-                key,
-                was_zero,
-            } => {
-                let vs = rt.vars.get(name)?;
-                let v = match *field {
-                    LOWER => vs.bounds(key).0,
-                    UPPER => vs.bounds(key).1,
-                    f => vs.get(f, key),
-                };
-                (v, was_zero)
-            }
-            Self::HeldVar { name, key } => {
-                let (lo, up) = rt.vars.get(name)?.bounds(key);
-                return (lo == up && lo.is_finite()).then_some(lo);
-            }
-        };
-        (v.is_finite() && (v == 0.0) == *was_zero).then_some(v)
-    }
 }
 
 #[derive(Clone, Debug)]
@@ -105,7 +73,19 @@ pub(super) struct CacheKey {
     pub hold: bool,
 }
 
-pub(super) struct ModelTemplate {
+/// Whether a call reads what has no version: random numbers, the clock, the state
+/// of the run, or how many records a variable or equation has.
+pub(super) fn reads_more(rt: &Runtime<'_>, name: &str, args: &[Id]) -> bool {
+    args.is_empty()
+        || crate::random::distribution(name)
+        || crate::grid::function(name)
+        || name == "card"
+            && matches!(&rt.program.exprs[args[0]].expr, Expr::Ref(r) if rt.field(&r.name).is_some())
+}
+
+/// The data that the equations of a model read, as versions: those of the values
+/// if they decide about rows and terms, otherwise those of the zeros.
+pub(super) struct Structure {
     pub options: BTreeMap<String, f64>,
     pub defs_version: u64,
     pub labels_len: usize,
@@ -115,15 +95,61 @@ pub(super) struct ModelTemplate {
     pub vars_fixed: Vec<(String, u64)>,
     pub var_fields_struct: Vec<(String, usize, u64)>,
     pub var_fields_value: Vec<(String, usize, u64)>,
-    pub slots: Vec<SlotSource>,
-    /// The slot whose value did not fit at the last try.
-    pub misfit: Cell<usize>,
-    pub cols: Vec<ColTemplate>,
-    pub held: Vec<(String, Key, usize)>,
-    pub rows: Vec<RowTemplate>,
 }
 
-impl ModelTemplate {
+impl Structure {
+    /// Takes over the present state. Returns whether it is that of the last call.
+    fn refresh(&mut self, rt: &Runtime<'_>, options: &BTreeMap<String, f64>) -> bool {
+        let same = self.matches(rt, options);
+        if same {
+            return true;
+        }
+        if self.options != *options {
+            self.options.clone_from(options);
+        }
+        self.defs_version = rt.defs_version;
+        self.labels_len = rt.labels.spelling.len();
+        self.sets = rt
+            .sets
+            .iter()
+            .map(|(name, set)| (name.clone(), set.version))
+            .collect();
+        for (all, value) in [
+            (&mut self.params_struct, false),
+            (&mut self.params_value, true),
+        ] {
+            for (name, ver) in all {
+                if let Some(p) = rt.params.get(name) {
+                    *ver = if value {
+                        p.value_version
+                    } else {
+                        p.structure_version
+                    };
+                }
+            }
+        }
+        for (name, ver) in &mut self.vars_fixed {
+            if let Some(v) = rt.vars.get(name) {
+                *ver = v.fixed_version;
+            }
+        }
+        for (all, value) in [
+            (&mut self.var_fields_struct, false),
+            (&mut self.var_fields_value, true),
+        ] {
+            for (name, field, ver) in all {
+                if let Some(v) = rt.vars.get(name) {
+                    *ver = if value {
+                        v.field_value_version[*field]
+                    } else {
+                        v.field_structure_version[*field]
+                    };
+                }
+            }
+        }
+        false
+    }
+
     fn matches(&self, rt: &Runtime<'_>, options: &BTreeMap<String, f64>) -> bool {
         if self.defs_version != rt.defs_version
             || self.labels_len != rt.labels.spelling.len()
@@ -176,7 +202,16 @@ impl ModelTemplate {
         }
         true
     }
+}
 
+pub(super) struct ModelTemplate {
+    pub slots: Vec<SlotSource>,
+    pub cols: Vec<ColTemplate>,
+    pub held: Vec<(String, Key, usize)>,
+    pub rows: Vec<RowTemplate>,
+}
+
+impl ModelTemplate {
     pub(super) fn instantiate(
         &self,
         rt: &Runtime<'_>,
@@ -184,18 +219,44 @@ impl ModelTemplate {
         hold: bool,
         options: &BTreeMap<String, f64>,
     ) -> Option<Problem> {
-        if !self.matches(rt, options) {
-            return None;
-        }
-        // A template that no longer fits mostly fails at the same place again.
-        if let Some(slot) = self.slots.get(self.misfit.get()) {
-            slot.value(rt)?;
-        }
         let mut slot_values = Vec::with_capacity(self.slots.len());
-        for (idx, slot) in self.slots.iter().enumerate() {
-            let Some(v) = slot.value(rt) else {
-                self.misfit.set(idx);
-                return None;
+        for slot in &self.slots {
+            let v = match slot {
+                SlotSource::Param {
+                    name,
+                    key,
+                    was_zero,
+                } => {
+                    let v = rt.params.get(name)?.get(key);
+                    if !v.is_finite() || (v == 0.0) != *was_zero {
+                        return None;
+                    }
+                    v
+                }
+                SlotSource::VarField {
+                    name,
+                    field,
+                    key,
+                    was_zero,
+                } => {
+                    let vs = rt.vars.get(name)?;
+                    let v = match *field {
+                        LOWER => vs.bounds(key).0,
+                        UPPER => vs.bounds(key).1,
+                        f => vs.get(f, key),
+                    };
+                    if !v.is_finite() || (v == 0.0) != *was_zero {
+                        return None;
+                    }
+                    v
+                }
+                SlotSource::HeldVar { name, key } => {
+                    let (lo, up) = rt.vars.get(name)?.bounds(key);
+                    if lo != up || !lo.is_finite() {
+                        return None;
+                    }
+                    lo
+                }
             };
             slot_values.push(v);
         }
@@ -315,67 +376,90 @@ impl ModelTemplate {
     }
 }
 
-/// What the earlier solves of one statement say about the worth of a template.
-/// Capturing one takes more time than it saves if no later solve can use it, and
-/// it scatters the memory of the solves after it.
-#[derive(Default)]
+/// The solves of one statement and the template for them.
 struct Site {
-    /// The sets at the last solve. If they change each time (e.g. a set of the
-    /// current year), no template fits until they stay the same.
-    sets: u64,
-    /// Templates captured since one was last used. A program that switches
-    /// parameters between zero and other values never uses one.
-    unused: u32,
-    /// Solves until the next attempt.
+    /// What the last captured solve read, in its state at the last solve.
+    last: Option<Structure>,
+    template: Option<ModelTemplate>,
+    worth: Worth,
+}
+
+/// Whether to capture a template. Capturing takes more time than it saves unless a
+/// later solve uses it, and that needs the same structure again.
+#[derive(Debug)]
+struct Worth {
+    /// How many solves in a row had the present structure.
+    run: u32,
+    /// There is a template for it.
+    captured: bool,
+    /// That template is of the first of these solves and has not served so far.
+    vain: bool,
+    /// How many new structures in a row may still come only once.
+    trust: u32,
+    /// Templates since the last use that did not fit although their structure came
+    /// again, and how many such solves to let pass before the next template.
+    misfits: u32,
     wait: u32,
 }
 
-impl Site {
-    /// A solve used the template. Keep it if only the next solve does not fit, as
-    /// some loops switch between two structures.
+impl Default for Worth {
+    fn default() -> Self {
+        // As if a structure had come twice before, so that the first solve captures.
+        Self {
+            run: 2,
+            captured: false,
+            vain: false,
+            trust: 0,
+            misfits: 0,
+            wait: 0,
+        }
+    }
+}
+
+impl Worth {
     fn used(&mut self) {
-        (self.unused, self.wait) = (0, 1);
+        self.run = self.run.saturating_add(1);
+        (self.vain, self.misfits, self.wait) = (false, 0, 0);
     }
 
-    /// Whether to capture after a solve that found no template. Two attempts in a
-    /// row, as the first solve of a loop often differs from the others, and then
-    /// after 3, 15, 63, ... and at most 1023 solves without one.
-    fn capture(&mut self, sets: u64) -> bool {
-        if self.sets != sets {
-            self.sets = sets;
-            return false;
+    /// Whether to capture at a solve without a fitting template. A new structure is
+    /// worth it if a template would have served one of the last two before it.
+    /// Otherwise wait for a second solve with the same structure.
+    fn capture(&mut self, same: bool) -> bool {
+        if same {
+            self.run = self.run.saturating_add(1);
+            if self.captured {
+                if self.wait > 0 {
+                    self.wait -= 1;
+                    return false;
+                }
+                // Then let 0, 1, 3, 7, ... and at most 63 such solves pass.
+                self.wait = (1 << self.misfits.min(6)) - 1;
+                self.misfits = self.misfits.saturating_add(1);
+            }
+            self.captured = true;
+        } else {
+            self.trust = if self.run > 1 && !self.vain {
+                2
+            } else {
+                self.trust.saturating_sub(1)
+            };
+            self.run = 1;
+            self.captured = self.trust > 0;
+            self.vain = self.captured;
         }
-        if self.wait > 0 {
-            self.wait -= 1;
-            return false;
-        }
-        self.wait = (1 << (2 * self.unused.min(5))) - 1;
-        self.unused += 1;
-        true
+        self.captured
     }
 }
 
 #[derive(Default)]
 pub(crate) struct ModelCache {
-    entries: RefCell<HashMap<CacheKey, ModelTemplate>>,
     sites: RefCell<HashMap<CacheKey, Site>>,
     hits: RefCell<usize>,
 }
 
-fn sets_hash(rt: &Runtime<'_>) -> u64 {
-    let mut h = 0xcbf2_9ce4_8422_2325_u64;
-    h ^= rt.sets.len() as u64;
-    h = h.wrapping_mul(0x1000_0000_01b3);
-    for (_, set) in rt.sets.iter() {
-        h ^= set.version;
-        h = h.wrapping_mul(0x1000_0000_01b3);
-    }
-    h
-}
-
 impl ModelCache {
     pub(crate) fn invalidate(&mut self) {
-        self.entries.get_mut().clear();
         self.sites.get_mut().clear();
     }
 
@@ -400,55 +484,93 @@ impl ModelCache {
             line: s.line,
             hold,
         };
-        let entries = self.entries.borrow();
-        if let Some(template) = entries.get(&key)
-            && let Some(problem) = template.instantiate(rt, s, hold, options)
+        let mut sites = self.sites.borrow_mut();
+        if sites.len() >= MAX_CACHED_MODELS && !sites.contains_key(&key) {
+            sites.clear();
+        }
+        let site = sites.entry(key).or_insert_with(|| Site {
+            last: None,
+            template: None,
+            worth: Worth::default(),
+        });
+        let same = site.last.as_mut().is_some_and(|x| x.refresh(rt, options));
+        if !same {
+            site.template = None;
+        }
+        if let Some(problem) = site
+            .template
+            .as_ref()
+            .and_then(|t| t.instantiate(rt, s, hold, options))
         {
             *self.hits.borrow_mut() += 1;
-            if let Some(site) = self.sites.borrow_mut().get_mut(&key) {
-                site.used();
-            }
+            site.worth.used();
             return (Some(problem), false);
         }
-        drop(entries);
-        let sh = sets_hash(rt);
-        let mut sites = self.sites.borrow_mut();
-        let site = sites.entry(key).or_insert_with(|| Site {
-            sets: sh,
-            ..Default::default()
-        });
-        (None, site.capture(sh))
+        (None, site.worth.capture(same))
     }
 
-    pub(super) fn insert(&self, key: CacheKey, template: ModelTemplate) {
-        let mut entries = self.entries.borrow_mut();
-        if entries.len() >= MAX_CACHED_MODELS && !entries.contains_key(&key) {
-            entries.clear();
+    /// Keeps what a capturing solve read, and its template if it has one.
+    pub(super) fn insert(
+        &self,
+        key: &CacheKey,
+        structure: Structure,
+        template: Option<ModelTemplate>,
+    ) {
+        if let Some(site) = self.sites.borrow_mut().get_mut(key) {
+            site.last = Some(structure);
+            site.template = template;
         }
-        entries.insert(key, template);
     }
 }
 
 #[cfg(test)]
 mod tests {
+    use super::Worth;
     use crate::{Job, Options, run};
 
+    /// The solves that capture if the structure is `state(i)` at solve `i` and a
+    /// template fits all solves with its structure, and how many solves use one.
+    fn captured(solves: usize, state: impl Fn(usize) -> usize) -> (Vec<usize>, usize) {
+        let (mut worth, mut last, mut template) = (Worth::default(), None, None);
+        let (mut all, mut hits) = (Vec::new(), 0);
+        for i in 1..=solves {
+            let now = Some(state(i));
+            if template == now {
+                worth.used();
+                hits += 1;
+            } else if worth.capture(last == now) {
+                template = now;
+                all.push(i);
+            }
+            last = now;
+        }
+        (all, hits)
+    }
+
     #[test]
-    fn unused_templates_are_captured_ever_more_rarely() {
-        let captured = |site: &mut super::Site, solves: usize| {
-            (0..solves).filter(|_| site.capture(7)).collect::<Vec<_>>()
-        };
-        let mut site = super::Site {
-            sets: 7,
-            ..Default::default()
-        };
-        assert_eq!(captured(&mut site, 1400), [0, 1, 5, 21, 85, 341, 1365]);
-        assert_eq!(captured(&mut site, 4096).len(), 4);
-        // After a solve that used one, a single other solve does not replace it.
-        site.used();
-        assert_eq!(captured(&mut site, 10), [1, 2, 6]);
-        // No template fits while the sets change each time.
-        assert!(!(8..40).any(|sets| site.capture(sets)));
+    fn templates_are_captured_for_structures_that_come_again() {
+        // One structure throughout, and a new one at each solve.
+        assert_eq!(captured(100, |_| 0), (vec![1], 99));
+        assert_eq!(captured(100, |i| i), (vec![1, 2], 0));
+        // The first solve differs, and the structure settles after 87 solves.
+        assert_eq!(captured(100, |i| i.min(2)), (vec![1, 2], 98));
+        assert_eq!(captured(340, |i| i.min(87)), (vec![1, 2, 88], 252));
+        // One change after many solves, and a single other solve among many.
+        assert_eq!(captured(100, |i| i / 50), (vec![1, 50, 100], 97));
+        assert_eq!(
+            captured(100, |i| usize::from(i == 50)),
+            (vec![1, 50, 51], 97)
+        );
+        // Two solves with each structure.
+        let (all, hits) = captured(100, |i| i / 2);
+        assert_eq!((&all[..4], hits), (&[1, 2, 4, 6][..], 49));
+    }
+
+    #[test]
+    fn templates_that_never_fit_are_captured_ever_more_rarely() {
+        let mut worth = Worth::default();
+        let all: Vec<_> = (1..=200).filter(|&i| worth.capture(i > 1)).collect();
+        assert_eq!(all, [1, 2, 3, 5, 9, 17, 33, 65, 129, 193]);
     }
 
     fn run_gams(source: &str) -> serde_json::Value {
@@ -1120,6 +1242,35 @@ loop(t,
         assert!((recs["t1"] - 2.0).abs() < 1e-8, "{recs:?}");
         assert!((recs["t2"] - 3.0).abs() < 1e-8, "{recs:?}");
         assert!((recs["t3"] - 2.0).abs() < 1e-8, "{recs:?}");
+    }
+
+    #[test]
+    fn a_loop_sees_what_an_equation_reads_other_than_values() {
+        let values = |equation: &str, change: &str| {
+            let out = run_gams(&format!(
+                "sets t /t1*t4/, i /a, b/; scalar p /1/; parameter q(i) /a 1/;
+                 variables z, x(i); x.l('a') = 1; equations e, f;
+                 f.. z =g= 0;
+                 {equation}
+                 model m /all/;
+                 loop(t, if(ord(t) = 3, {change};); solve m using lp min z;);"
+            ));
+            assert!(out.get("error").is_none(), "{out}");
+            let solves = out["solves"].as_array().unwrap().clone();
+            let objective = |s: &serde_json::Value| s["objective"].as_f64().unwrap();
+            solves.iter().map(objective).collect::<Vec<_>>()
+        };
+        for (equation, change, before, after) in [
+            ("e$(card(x) > 1).. z =g= 2;", "x.l('b') = 1", 0., 2.),
+            ("e.. z =g= card(x);", "x.l('b') = 1", 1., 2.),
+            ("e.. z =g= sum(i$(card(x) > 1), 1);", "x.l('b') = 1", 0., 2.),
+            ("e.. z =g= card(q);", "q('b') = 1", 1., 2.),
+            ("e.. z =g= ord('ABC', p);", "p = 2", 65., 66.),
+            ("e$(ord('ABC', p) > 65).. z =g= 2;", "p = 2", 0., 2.),
+        ] {
+            let found = values(equation, change);
+            assert_eq!(found, [before, before, after, after], "{equation}");
+        }
     }
 
     #[test]
