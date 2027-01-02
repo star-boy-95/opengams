@@ -1,6 +1,6 @@
 //! Complementarity is a property of the original rows. A small merit
 //! on a scaled or folded system is never a certificate.
-use super::gradient::Slopes;
+use super::gradient::{Slopes, settled, slopes, value_enclosure};
 use crate::algebra::{Step, activity};
 use crate::arithmetic::Op;
 use crate::generate::{Column, Problem, Row, residual::ulp};
@@ -161,13 +161,113 @@ fn allowance(dist: f64, near: f64, tol: f64) -> f64 {
 
 /// What a residual may exceed its tolerance by, to tell a violation from
 /// a point that no search can improve.
-#[derive(Clone, Copy, PartialEq)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 enum Slack {
     None,
     /// A step to the next number changes the residual by this much.
     LastDigit,
     /// Also what binary64 does not show of it.
     Unseen,
+}
+
+/// Whether the slopes are unknown, and what the row may miss by.
+fn row_tolerance(
+    p: &Problem,
+    r: &Row,
+    x: &[f64],
+    slack: Slack,
+    grad: Option<Slopes>,
+) -> (bool, f64) {
+    let unknown = grad.is_none();
+    let mut grad = grad.unwrap_or_default();
+    let mut tol = if unknown {
+        0.
+    } else {
+        settled_tolerance(p, r, &mut grad, x)
+    };
+    if slack != Slack::None {
+        tol += grad
+            .terms
+            .iter()
+            .filter(|(j, _)| p.cols[**j].lo != p.cols[**j].up)
+            .map(|(&j, &g)| g.abs() * ulp(x[j]))
+            .sum::<f64>();
+    }
+    (unknown, tol)
+}
+
+/// The range that the row's value has to lie in.
+fn window(p: &Problem, r: &Row, x: &[f64], tol: f64) -> (f64, f64) {
+    let Some(j) = r.pair else {
+        return (-tol, tol);
+    };
+    let v = &p.cols[j];
+    let near = step(v);
+    (
+        -allowance(v.up - x[j], near, tol),
+        allowance(x[j] - v.lo, near, tol),
+    )
+}
+
+/// Note a column whose row holds it at a bound.
+fn hold(held: &mut Option<Vec<f64>>, x: &[f64], j: usize, bound: f64) {
+    if x[j] != bound {
+        held.get_or_insert_with(|| x.to_vec())[j] = bound;
+    }
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Lets a test compare with the verdicts of MPFR alone.
+    static EXACT: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// True if the outward binary64 range alone shows that the exact range,
+/// which lies inside it, passes, and which bound it holds the column at.
+/// Any doubt, and every failing row, is left to MPFR. Not for
+/// `Slack::Unseen`, whose tolerance depends on the exact range.
+fn plainly_passes(
+    p: &Problem,
+    r: &Row,
+    x: &[f64],
+    slack: Slack,
+    held: &mut Option<Vec<f64>>,
+) -> bool {
+    #[cfg(test)]
+    if EXACT.get() {
+        return false;
+    }
+    let Some([lo, hi]) = value_enclosure(&r.expression, x) else {
+        return false;
+    };
+    // The exact range must ask for slopes if and only if this one does.
+    let inside = -TOL <= lo && hi <= TOL;
+    if slack == Slack::None && !inside && lo <= TOL && hi >= -TOL {
+        return false;
+    }
+    let grad = if slack != Slack::None || inside {
+        // Slopes that need MPFR cost more than the exact range saves.
+        let Some(grad) = settled(r, x) else {
+            return false;
+        };
+        grad
+    } else {
+        Slopes::default()
+    };
+    let (_, tol) = row_tolerance(p, r, x, slack, Some(grad));
+    let (low, high) = window(p, r, x, tol);
+    if !(low <= lo && hi <= high) {
+        return false;
+    }
+    let Some(j) = r.pair else { return true };
+    if lo > tol {
+        hold(held, x, j, p.cols[j].lo);
+    } else if hi < -tol {
+        hold(held, x, j, p.cols[j].up);
+    } else {
+        return -tol <= lo && hi <= tol;
+    }
+    true
 }
 
 fn check(p: &Problem, x: &[f64], slack: Slack, first: bool) -> Option<Failures> {
@@ -189,6 +289,9 @@ fn check(p: &Problem, x: &[f64], slack: Slack, first: bool) -> Option<Failures> 
         if r.pair.is_some_and(|j| p.cols[j].lo == p.cols[j].up) {
             continue;
         }
+        if slack != Slack::Unseen && plainly_passes(p, r, x, slack, &mut held) {
+            continue;
+        }
         let [lo, hi] = r.interval(x)?;
         if lo == 0. && hi == 0. {
             continue;
@@ -197,47 +300,21 @@ fn check(p: &Problem, x: &[f64], slack: Slack, first: bool) -> Option<Failures> 
         // differentiating there during the search.
         let need = slack != Slack::None || lo <= TOL && hi >= -TOL;
         let grad = if need {
-            super::gradient::slopes(r, x)
+            slopes(r, x)
         } else {
             Some(Slopes::default())
         };
-        let unknown = grad.is_none();
-        let mut grad = grad.unwrap_or_default();
-        let mut tol = if unknown {
-            0.
-        } else {
-            settled_tolerance(p, r, &mut grad, x)
-        };
-        if slack != Slack::None {
-            tol += grad
-                .terms
-                .iter()
-                .filter(|(j, _)| p.cols[**j].lo != p.cols[**j].up)
-                .map(|(&j, &g)| g.abs() * ulp(x[j]))
-                .sum::<f64>();
-            if slack == Slack::Unseen {
-                tol += r.hidden(x, [lo, hi]);
-            }
+        let (unknown, mut tol) = row_tolerance(p, r, x, slack, grad);
+        if slack == Slack::Unseen {
+            tol += r.hidden(x, [lo, hi]);
         }
-        let (low, high) = if let Some(j) = r.pair {
-            let v = &p.cols[j];
-            let near = step(v);
-            (
-                -allowance(v.up - x[j], near, tol),
-                allowance(x[j] - v.lo, near, tol),
-            )
-        } else {
-            (-tol, tol)
-        };
+        let (low, high) = window(p, r, x, tol);
         if low <= lo && hi <= high {
             if let Some(j) = r.pair
                 && (hi > tol || lo < -tol)
             {
                 let v = &p.cols[j];
-                let bound = if hi > tol { v.lo } else { v.up };
-                if x[j] != bound {
-                    held.get_or_insert_with(|| x.to_vec())[j] = bound;
-                }
+                hold(&mut held, x, j, if hi > tol { v.lo } else { v.up });
             }
         } else {
             let gap = if unknown || hi >= low && lo <= high {
@@ -263,7 +340,10 @@ fn check(p: &Problem, x: &[f64], slack: Slack, first: bool) -> Option<Failures> 
     if let Some(at_bounds) = held {
         for r in &p.rows {
             if !r.pair.is_some_and(|j| p.cols[j].lo == p.cols[j].up) {
-                r.interval(&at_bounds)?;
+                // Only whether the row has a value there matters.
+                if value_enclosure(&r.expression, &at_bounds).is_none() {
+                    r.interval(&at_bounds)?;
+                }
             }
         }
     }
@@ -528,5 +608,309 @@ mod tests {
             assert_eq!(result["model_status"], 1, "{out}");
             assert_eq!(result["primal"][1] == 0., at_zero, "{out}");
         }
+    }
+
+    /// The same verdict in every part, with and without binary64. Returns how
+    /// many rows binary64 alone passed.
+    fn compare(p: &Problem, x: &[f64], label: &str) -> usize {
+        for slack in [Slack::None, Slack::LastDigit, Slack::Unseen] {
+            for first in [false, true] {
+                let run = |exact| {
+                    EXACT.set(exact);
+                    let found = check(p, x, slack, first);
+                    EXACT.set(false);
+                    format!("{found:?}")
+                };
+                assert_eq!(run(false), run(true), "{label} {slack:?} first {first}");
+            }
+        }
+        let passed = |r: &&Row| plainly_passes(p, r, x, Slack::None, &mut None);
+        p.rows.iter().filter(passed).count()
+    }
+
+    fn number(v: f64) -> Vec<Step> {
+        vec![Number(v)]
+    }
+    fn column(j: usize) -> Vec<Step> {
+        vec![Variable(j)]
+    }
+    fn binary(a: Vec<Step>, b: Vec<Step>, op: Op) -> Vec<Step> {
+        a.into_iter().chain(b).chain([Binary(op)]).collect()
+    }
+    fn unary(a: Vec<Step>, op: &'static str) -> Vec<Step> {
+        a.into_iter().chain([Step::Function(op)]).collect()
+    }
+    fn extremum(a: Vec<Step>, b: Vec<Step>, minimum: bool) -> Vec<Step> {
+        a.into_iter()
+            .chain(b)
+            .chain([Step::Extremum(minimum)])
+            .collect()
+    }
+    fn add(a: Vec<Step>, b: Vec<Step>) -> Vec<Step> {
+        binary(a, b, Op::Add)
+    }
+    fn sub(a: Vec<Step>, b: Vec<Step>) -> Vec<Step> {
+        binary(a, b, Op::Sub)
+    }
+    fn mul(a: Vec<Step>, b: Vec<Step>) -> Vec<Step> {
+        binary(a, b, Op::Mul)
+    }
+
+    fn row(expression: Vec<Step>, pair: Option<usize>) -> Row {
+        Row {
+            name: "e".into(),
+            key: vec![],
+            sense: "e",
+            folded: expression.clone(),
+            expression,
+            level_shift: 0.,
+            affine: None,
+            rhs: 0.,
+            line: 1,
+            pair,
+        }
+    }
+
+    fn variable(lo: f64, up: f64) -> Column {
+        Column {
+            name: "x".into(),
+            key: vec![],
+            lo,
+            up,
+            initial: lo.max(-1.).min(up.min(1.)),
+            integer: false,
+        }
+    }
+
+    #[test]
+    fn a_row_whose_slopes_need_mpfr_is_left_to_its_exact_value() {
+        if !opengams_native::precise::available() {
+            return;
+        }
+        // All are exactly 0, which MPFR shows without any slope.
+        let one = || number(1.);
+        for (expression, at, fast) in [
+            (sub(extremum(column(0), one(), false), one()), 1., false),
+            (unary(sub(column(0), one()), "abs"), 1., false),
+            (
+                sub(extremum(column(0), one(), false), number(1.5)),
+                1.5,
+                true,
+            ),
+            (sub(column(0), one()), 1., true),
+        ] {
+            let p = Problem {
+                cols: vec![variable(0., 2.)],
+                rows: vec![row(expression, Some(0))],
+                ..Default::default()
+            };
+            assert_eq!(
+                compare(&p, &[at], "tie") == 1,
+                fast,
+                "{:?}",
+                p.rows[0].expression
+            );
+        }
+    }
+
+    #[test]
+    fn fast_rows_keep_the_exact_verdict_at_adversarial_points() {
+        if !opengams_native::precise::available() {
+            return;
+        }
+        let x = Variable(0);
+        let large = add(number(1e16), number(1.));
+        let cancelled = sub(sub(large, number(1e16)), number(1.));
+        let rows = [
+            add(
+                mul(number(1e-8), sub(column(0), number(1.))),
+                mul(cancelled, column(0)),
+            ),
+            add(
+                sub(
+                    mul(number(1e6), unary(column(0), "exp")),
+                    mul(number(1e6), unary(column(0), "exp")),
+                ),
+                mul(number(1e-8), sub(column(0), number(1.))),
+            ),
+            number(TOL.next_down()),
+            number(TOL.next_up()),
+            number((-TOL).next_down()),
+            number((-TOL).next_up()),
+            binary(column(0), number(-0.5), Op::Pow),
+            unary(add(column(0), number(1e-300)), "log"),
+            unary(column(0), "sqrt"),
+            binary(column(0), add(column(0), number(1e-300)), Op::Div),
+            extremum(column(0), number(1e-7), true),
+            extremum(column(0), number(-1e-7), false),
+            vec![x, Number(1e-12), Binary(Op::Mul)],
+        ];
+        for (lo, up) in [
+            (0., 2.),
+            (0., f64::INFINITY),
+            (f64::NEG_INFINITY, f64::INFINITY),
+        ] {
+            for pair in [None, Some(0)] {
+                for expression in &rows {
+                    let p = Problem {
+                        cols: vec![variable(lo, up)],
+                        rows: vec![row(expression.clone(), pair)],
+                        ..Default::default()
+                    };
+                    for at in [1e-14, 1e-12, 1e-8, 1e-6, 1., 1.5] {
+                        compare(&p, &[at], "adversarial");
+                    }
+                }
+            }
+        }
+        let fixed = Problem {
+            cols: vec![variable(1., 1.)],
+            rows: vec![row(rows[0].clone(), Some(0))],
+            ..Default::default()
+        };
+        compare(&fixed, &[1.], "fixed pair");
+        // Ranges that straddle the tolerance, and a second row that has no
+        // value if the first one holds x at 0.
+        let wide = sub(add(column(0), number(1e9)), number(1e9));
+        let log = unary(column(0), "log");
+        for k in -40..40 {
+            let p = Problem {
+                cols: vec![variable(0., 2.)],
+                rows: vec![
+                    row(
+                        add(wide.clone(), number(TOL + 1e-8 * f64::from(k))),
+                        Some(0),
+                    ),
+                    row(sub(log.clone(), log.clone()), None),
+                ],
+                ..Default::default()
+            };
+            compare(&p, &[1e-8], "held");
+        }
+    }
+
+    struct Draw(u64);
+    impl Draw {
+        fn next(&mut self) -> u64 {
+            self.0 = self
+                .0
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            self.0 >> 11
+        }
+        fn uniform(&mut self) -> f64 {
+            self.next() as f64 / (1u64 << 53) as f64
+        }
+        fn pick(&mut self, n: usize) -> usize {
+            (self.next() % n as u64) as usize
+        }
+        fn constant(&mut self) -> f64 {
+            let sign = if self.pick(2) == 0 { -1. } else { 1. };
+            match self.pick(8) {
+                0 => 0.,
+                1 => sign * 10f64.powf(16. * self.uniform() - 8.),
+                2 => sign * 1e16,
+                3 => sign * 1e-16,
+                _ => sign * 4. * self.uniform(),
+            }
+        }
+    }
+
+    fn positive_part(expression: Vec<Step>) -> Vec<Step> {
+        add(unary(expression, "abs"), number(0.05))
+    }
+
+    fn random_expression(draw: &mut Draw, depth: usize) -> Vec<Step> {
+        if depth == 0 || draw.uniform() < 0.35 {
+            return if draw.uniform() < 0.55 {
+                column(draw.pick(3))
+            } else {
+                number(draw.constant())
+            };
+        }
+        let a = random_expression(draw, depth - 1);
+        match draw.pick(10) {
+            0 => add(a, random_expression(draw, depth - 1)),
+            1 => sub(a, random_expression(draw, depth - 1)),
+            2 => mul(a, random_expression(draw, depth - 1)),
+            3 => binary(
+                a,
+                positive_part(random_expression(draw, depth - 1)),
+                Op::Div,
+            ),
+            4 => binary(
+                positive_part(a),
+                number([0.25, 0.5, -0.5, 2.][draw.pick(4)]),
+                Op::Pow,
+            ),
+            5 => unary(mul(number(0.1), a), "exp"),
+            6 => unary(positive_part(a), "log"),
+            7 => unary(positive_part(a), "sqrt"),
+            8 => unary(a, "sqr"),
+            _ => extremum(a, random_expression(draw, depth - 1), draw.pick(2) == 0),
+        }
+    }
+
+    #[test]
+    fn fast_rows_keep_the_exact_verdict_on_random_rows() {
+        if !opengams_native::precise::available() {
+            return;
+        }
+        let (mut passed, mut rows_seen) = (0, 0);
+        for seed in 0..600u64 {
+            let mut draw = Draw(0x9e3779b97f4a7c15 ^ seed.wrapping_mul(0xbf58476d1ce4e5b9));
+            let bounds = match seed % 4 {
+                0 => [(0., 4.), (0., 4.), (0., 4.)],
+                1 => [(0., f64::INFINITY), (0., 4.), (-4., 4.)],
+                2 => [(f64::NEG_INFINITY, f64::INFINITY), (0., 4.), (0., 4.)],
+                _ => [(1., 1.), (0., f64::INFINITY), (-4., 4.)],
+            };
+            let cols: Vec<_> = bounds.iter().map(|&(lo, up)| variable(lo, up)).collect();
+            let x: Vec<f64> = cols
+                .iter()
+                .map(|v| {
+                    let at = match draw.pick(4) {
+                        0 => v.lo,
+                        1 => v.lo + 1e-9,
+                        _ => 2. * draw.uniform(),
+                    };
+                    if at.is_finite() {
+                        at.max(v.lo).min(v.up)
+                    } else {
+                        0.
+                    }
+                })
+                .collect();
+            let rows: Vec<_> = (0..1 + draw.pick(3))
+                .map(|_| {
+                    let mut e = random_expression(&mut draw, 3);
+                    let pair = (draw.pick(5) > 0).then(|| draw.pick(3));
+                    // Put most rows at, or around, the edge of the tolerance.
+                    let mut r = row(e.clone(), pair);
+                    if let Ok(value) = r.residual(&x)
+                        && value.is_finite()
+                        && draw.pick(5) > 0
+                    {
+                        let off = [0., TOL, TOL * (1. + 1e-9), TOL * (1. - 1e-9), 1e-9, 0.1];
+                        let sign = [1., -1.][draw.pick(2)];
+                        e = sub(e, number(value + sign * off[draw.pick(6)]));
+                        r = row(e, pair);
+                    }
+                    r
+                })
+                .collect();
+            rows_seen += rows.len();
+            let p = Problem {
+                cols,
+                rows,
+                ..Default::default()
+            };
+            passed += compare(&p, &x, &format!("seed {seed}"));
+        }
+        // Both paths have to be in use.
+        assert!(
+            passed > rows_seen / 10 && passed < rows_seen,
+            "{passed}/{rows_seen}"
+        );
     }
 }
