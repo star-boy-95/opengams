@@ -573,3 +573,110 @@ fn power_of_two_scaling_and_permutation_metamorphic() {
         }
     }
 }
+
+#[test]
+fn report_equations_do_not_hide_missing_minima() {
+    if !opengams_native::nonlinear::available() || !opengams_native::precise::available() {
+        return;
+    }
+    let cases = [
+        (
+            "exp_1e4_no_report",
+            "variables z, a, b; equations o; a.l = 1e4;
+             o.. z =e= exp(-(a + b - 1e4));
+             model m /all/; solve m using nlp min z;",
+        ),
+        (
+            "exp_1e6_no_report",
+            "variables z, a, b; equations o; a.l = 1e6;
+             o.. z =e= exp(-(a + b - 1e6));
+             model m /all/; solve m using nlp min z;",
+        ),
+        (
+            "exp_1e4_with_report",
+            "variables z, a, b, y; equations o, r; a.l = 1e4;
+             o.. z =e= exp(-(a + b - 1e4));
+             r.. y =e= 1e8*(a + b - 1e4) + 1;
+             model m /all/; solve m using nlp min z;",
+        ),
+        (
+            "exp_1e6_with_report",
+            "variables z, a, b, y; equations o, r; a.l = 1e6;
+             o.. z =e= exp(-(a + b - 1e6));
+             r.. y =e= 1e8*(a + b - 1e6) + 1;
+             model m /all/; solve m using nlp min z;",
+        ),
+        (
+            "exp_1e6_with_report_and_offset",
+            "variables z, a, b, y; equations o, r; a.l = 1e6;
+             o.. z =e= 1e6 + exp(-(a + b - 1e6));
+             r.. y =e= 1e8*(a + b - 1e6) + 1;
+             model m /all/; solve m using nlp min z;",
+        ),
+        (
+            "exp_1e8_with_report_and_offset",
+            "variables z, a, b, y; equations o, r; a.l = 1e8;
+             o.. z =e= 1e6 + exp(-(a + b - 1e8));
+             r.. y =e= 1e8*(a + b - 1e8) + 1;
+             model m /all/; solve m using nlp min z;",
+        ),
+        (
+            "sqr_exp_no_report",
+            "variables z, x0, x2, x3; equations o; x0.l = 2.5; x2.l = 2.5; x3.l = 1;
+             o.. z =e= 0.5*sqr(x0 + 2*x2 - 1) + exp(0.5*x3 + 0.5*x0);
+             model m /all/; solve m using nlp min z;",
+        ),
+        (
+            "sqr_exp_with_report",
+            "variables z, x0, x2, x3, r; equations o, req; x0.l = 2.5; x2.l = 2.5; x3.l = 1;
+             o.. z =e= 0.5*sqr(x0 + 2*x2 - 1) + exp(0.5*x3 + 0.5*x0);
+             req.. r =e= 1 - x3;
+             model m /all/; solve m using nlp min z;",
+        ),
+        (
+            "exp_1e4_chained_nonlinear_report",
+            "variables z, a, b, y1, y2; equations o, r1, r2; a.l = 1e4;
+             o.. z =e= exp(-(a + b - 1e4));
+             r1.. y1 =e= 1e-8*sqr(a + b - 1e4) + 1;
+             r2.. y2 =e= 1e8*y1 + exp(a - 1e4);
+             model m /all/; solve m using nlp min z;",
+        ),
+    ];
+    for (name, src) in cases {
+        for solver in ["", "ipopt", "auglag"] {
+            let full = if solver.is_empty() {
+                src.to_owned()
+            } else {
+                format!("option nlp = {solver};\n{src}")
+            };
+            let s = run_nlp(&full);
+            let ms = s["model_status"].as_i64().unwrap();
+            assert!(
+                !matches!(ms, 1 | 2),
+                "{name} ({solver}): claimed optimum {ms}: {s}"
+            );
+        }
+    }
+
+    // Valid minimum with linear, nonlinear, and chained reports of scale 1e-8..1e8 stays 2/1.
+    for scale in ["1e-8", "1", "1e8"] {
+        for solver in ["", "ipopt", "auglag"] {
+            let opt = if solver.is_empty() {
+                String::new()
+            } else {
+                format!("option nlp = {solver};\n")
+            };
+            let s = run_nlp(&format!(
+                "{opt}variables z, a, b, y1, y2; equations o, r1, r2;
+                 o.. z =e= sqr(a - 2) + sqr(b + 3);
+                 r1.. y1 =e= {scale}*(a + b) + 1;
+                 r2.. y2 =e= {scale}*sin(a) + y1;
+                 model m /all/; solve m using nlp min z;"
+            ));
+            assert_eq!(
+                s["model_status"], 2,
+                "valid min scale={scale} ({solver}): {s}"
+            );
+        }
+    }
+}

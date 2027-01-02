@@ -446,6 +446,117 @@ fn range_at(p: &Problem, r: &Row, y: &[f64], d: &[f64]) -> Option<[f64; 2]> {
     enclosure::original(&steps, y)
 }
 
+/// The problem without the equations that only report a value, and the point in it.
+///
+/// Such an equation defines a free column that is not the objective and is in no other
+/// row, with a constant slope that is not zero. Whatever the other columns do, that
+/// column follows, so the equation limits nothing else. Once it is gone, a column it
+/// used may become such a value in turn: a chain of reports goes row by row. A row with
+/// the objective column stays while it is the last row of that column, and so does
+/// every row of a model with `ifthen` branches.
+///
+/// Leaving out rows can only widen the problem. The point has held all rows of the
+/// original, so a local minimum of the wider problem is one of the original too.
+fn without_reports(p: &Problem, x: &[f64]) -> Option<(Problem, Vec<f64>)> {
+    let (n, m) = (p.cols.len(), p.rows.len());
+    if !p.branches.is_empty() {
+        return None;
+    }
+    let binds = |i: usize| p.rows[i].sense != "n";
+    let mut cols: Vec<Vec<usize>> = Vec::with_capacity(m);
+    let mut rows: Vec<Vec<usize>> = vec![Vec::new(); n];
+    for (i, r) in p.rows.iter().enumerate() {
+        let written = r
+            .expression
+            .iter()
+            .chain(&r.folded)
+            .filter_map(|s| match s {
+                Step::Column(j) => Some(*j),
+                _ => None,
+            });
+        let mut own: Vec<usize> = r.columns().chain(written).collect();
+        own.sort_unstable();
+        own.dedup();
+        if binds(i) {
+            for &j in &own {
+                rows[j].push(i);
+            }
+        }
+        cols.push(own);
+    }
+    let slope = |ops: &[Step], j: usize| {
+        crate::auglag::objective::linear_term(ops, j).filter(|c| c.is_finite() && c.abs() > 1e-12)
+    };
+    let follows = |i: usize, j: usize| {
+        let r = &p.rows[i];
+        let used = match &r.affine {
+            Some(a) => a.terms.get(&j).copied().filter(|c| c.abs() > 1e-12),
+            None => slope(&r.folded, j),
+        };
+        r.sense == "e" && used.is_some() && slope(&r.expression, j).is_some()
+    };
+    let free = |j: usize| {
+        let v = &p.cols[j];
+        j != 0 && v.lo == f64::NEG_INFINITY && v.up == f64::INFINITY
+    };
+    let mut count: Vec<usize> = rows.iter().map(Vec::len).collect();
+    let (mut report, mut gone) = (vec![false; m], vec![false; n]);
+    let mut next: Vec<usize> = (0..n).filter(|&j| count[j] == 1).collect();
+    while let Some(j) = next.pop() {
+        if gone[j] || count[j] != 1 || !free(j) {
+            continue;
+        }
+        let Some(&i) = rows[j].iter().find(|&&i| !report[i]) else {
+            continue;
+        };
+        if !follows(i, j) || cols[i].contains(&0) && count[0] < 2 {
+            continue;
+        }
+        (report[i], gone[j]) = (true, true);
+        for &k in &cols[i] {
+            count[k] -= 1;
+            if count[k] == 1 {
+                next.push(k);
+            }
+        }
+    }
+    if !gone.contains(&true) {
+        return None;
+    }
+    let mut place = vec![None; n];
+    let (mut kept, mut y) = (Vec::new(), Vec::new());
+    for j in (0..n).filter(|&j| !gone[j]) {
+        place[j] = Some(kept.len());
+        kept.push(p.cols[j].clone());
+        y.push(x[j]);
+    }
+    // Free rows bind nothing, and may name a column that is gone.
+    let mut left = Vec::new();
+    for (i, r) in p.rows.iter().enumerate() {
+        if report[i] || !binds(i) {
+            continue;
+        }
+        let mut r = r.clone();
+        if let Some(a) = &mut r.affine {
+            a.remap(&place);
+        }
+        for step in r.expression.iter_mut().chain(&mut r.folded) {
+            if let Step::Column(j) = step {
+                *j = place[*j]?;
+            }
+        }
+        left.push(r);
+    }
+    let reduced = Problem {
+        cols: kept,
+        rows: left,
+        options: p.options.clone(),
+        omitted: p.omitted.clone(),
+        ..Problem::default()
+    };
+    Some((reduced, y))
+}
+
 /// For each free column that only one row has, the number of that row among those that
 /// bind. Such a column follows its row: it is the objective, or a value to report.
 fn only_rows(p: &Problem) -> Vec<Option<usize>> {
@@ -855,6 +966,10 @@ fn certify_inner(
             return CertVerdict::Indeterminate(RejectReason::PrimalIndeterminate(detail));
         }
     }
+    // All rows hold. A value that is only reported has no say in whether the point is
+    // a minimum: its own scale and slopes are those of no direction of the problem.
+    let reduced = without_reports(p, x);
+    let (p, x) = reduced.as_ref().map_or((p, x), |(q, y)| (q, y.as_slice()));
     let n = p.cols.len();
     let fixed: Vec<bool> = p.cols.iter().map(|v| v.lo == v.up).collect();
     let not_convex = || {
@@ -1050,7 +1165,19 @@ fn certify_inner(
         &late,
         &budget_reason,
     ) {
-        Ok(None) => CertVerdict::Certified(Certified(())),
+        Ok(None) => {
+            let tail = (!graph.quadratic())
+                .then(|| ctx.falls_on(&mut graph, &dual, &grad, &unsettled, h_at_x.as_deref()));
+            match tail.flatten() {
+                Some(j) => {
+                    CertVerdict::FeasibleNonoptimal(RejectReason::DualStationarity(format!(
+                        "slope of {} does not turn beyond its Newton step",
+                        p.cols[j].name
+                    )))
+                }
+                None => CertVerdict::Certified(Certified(())),
+            }
+        }
         Ok(Some(why)) => CertVerdict::BudgetUnfinished(why),
         Err(reason) => {
             if let Some(why) = budget_reason.get() {
@@ -2450,6 +2577,40 @@ impl<'a> Ctx<'a> {
             }
         }
         None
+    }
+
+    /// A column along whose slope there is no minimum close by. At a minimum, far beyond
+    /// the Newton step of one column the slope points back. On a tail such as `exp(-x)`
+    /// it keeps its sign however far the step goes, while gradient, curvature and the
+    /// change of the objective all vanish together.
+    fn falls_on(
+        &self,
+        graph: &mut Program,
+        dual: &RecoveredDuals,
+        grad: &[f64],
+        unsettled: &[usize],
+        h: Option<&[f64]>,
+    ) -> Option<usize> {
+        let h = h?;
+        let mut curvature = vec![0.; self.x.len()];
+        for (&[i, j], &v) in self.hess_pat.iter().zip(h) {
+            if i == j {
+                curvature[i as usize] += v;
+            }
+        }
+        // A tail shows in any of its columns; a few are enough and bound the work.
+        let curved = unsettled.iter().filter(|&&j| curvature[j] > 0.);
+        curved.take(64).copied().find(|&j| {
+            let step = -grad[j] / curvature[j];
+            let mut y = self.x.to_vec();
+            y[j] += 64. * step;
+            let column = &self.p.cols[j];
+            if y[j] == self.x[j] || !(y[j] >= column.lo && y[j] <= column.up) {
+                return false;
+            }
+            self.lagrangian_grad(graph, &y, &dual.lambda, dual)
+                .is_some_and(|g| g[j] == 0. || (g[j] > 0.) != (step > 0.))
+        })
     }
 
     fn lagrangian_grad(
@@ -5145,6 +5306,117 @@ mod tests {
                 matches!(found, CertVerdict::FeasibleNonoptimal(_)),
                 "{rows}: {found:?}"
             );
+        }
+    }
+
+    #[test]
+    fn a_value_that_is_only_reported_does_not_decide_the_verdict() {
+        if !available() {
+            return;
+        }
+        let at = |p: &Problem, name: &str| p.cols.iter().position(|c| c.name == name).unwrap();
+        // Points where solvers stopped on the models of #224. None has a minimum.
+        for (c, offset, a, b) in [
+            (
+                1e4_f64,
+                0_f64,
+                10070.046510852626_f64,
+                -5.329758221523382_f64,
+            ),
+            (1e6, 0., 1000070.0465558633, -5.329759963827028),
+            (1e6, 1e6, 1000025.8867183643, 4.3655301595890705e-11),
+            (1e6, 1e6, 1000329.4892293372, -4.6875e-09),
+            (1e8, 1e6, 99971203.15402697, 28821.12847974),
+        ] {
+            let (p, s) = generated(&format!(
+                "variables z, a, b, y; equations o, r;
+                 o.. z =e= {offset} + exp(-(a + b - {c})); r.. y =e= 1e8*(a + b - {c}) + 1;"
+            ));
+            let mut x = vec![0.; p.cols.len()];
+            (x[at(&p, "a")], x[at(&p, "b")]) = (a, b);
+            x[at(&p, "y")] = 1e8 * (a + b - c) + 1.;
+            x[at(&p, "z")] = offset + (-(a + b - c)).exp();
+            let found = certify(&p, &s, &x);
+            assert!(
+                matches!(found, CertVerdict::FeasibleNonoptimal(_)),
+                "{c} {offset}: {found:?}"
+            );
+        }
+        let (p, s) = generated(
+            "variables z, x0, x2, x3, r; equations o, d;
+             o.. z =e= 0.5*sqr(x0 + 2*x2 - 1) + exp(0.5*x3 + 0.5*x0); d.. r =e= 1 - x3;",
+        );
+        let (x0, x2, x3) = (
+            3144.866658023133_f64,
+            -1571.9333290115665_f64,
+            -3334.892794595963_f64,
+        );
+        let mut x = vec![0.; p.cols.len()];
+        (x[at(&p, "x0")], x[at(&p, "x2")], x[at(&p, "x3")]) = (x0, x2, x3);
+        x[at(&p, "r")] = 1. - x3;
+        x[at(&p, "z")] = 0.5 * (x0 + 2. * x2 - 1.).powi(2) + (0.5 * x3 + 0.5 * x0).exp();
+        let found = certify(&p, &s, &x);
+        assert!(
+            matches!(found, CertVerdict::FeasibleNonoptimal(_)),
+            "{found:?}"
+        );
+
+        // A minimum keeps its confirmation with a chain of reports of any scale, and
+        // a report that does not hold still makes the point infeasible.
+        for scale in [1e-8_f64, 1., 1e8] {
+            let (p, s) = generated(&format!(
+                "variables z, a, b, y1, y2, y3; equations o, r1, r2, r3;
+                 o.. z =e= sqr(a - 2) + sqr(b + 3); r1.. y1 =e= {scale:e}*(a + b) + 1;
+                 r2.. y2 =e= {scale:e}*sqr(a) + y1 + sin(a); r3.. y3 =e= y2 - {scale:e}*b;"
+            ));
+            let mut x = vec![0.; p.cols.len()];
+            (x[at(&p, "a")], x[at(&p, "b")]) = (2., -3.);
+            let y1 = 1. - scale;
+            let y2 = scale * 4. + y1 + 2_f64.sin();
+            (x[at(&p, "y1")], x[at(&p, "y2")]) = (y1, y2);
+            x[at(&p, "y3")] = y2 + 3. * scale;
+            let found = certify(&p, &s, &x);
+            assert!(
+                matches!(found, CertVerdict::Certified(_)),
+                "{scale:e}: {found:?}"
+            );
+            let reduced = without_reports(&p, &x).unwrap().0;
+            assert_eq!(
+                (reduced.cols.len(), reduced.rows.len()),
+                (3, 1),
+                "{scale:e}"
+            );
+            x[at(&p, "y3")] += 1f64.max(1e-3 * y2.abs());
+            let found = certify(&p, &s, &x);
+            assert!(
+                matches!(found, CertVerdict::Infeasible(_)),
+                "{scale:e}: {found:?}"
+            );
+        }
+
+        // Rows that limit something stay: an inequality, a bounded value, one that
+        // enters curved or with a slope of zero, one in two rows, the row that defines
+        // the objective, and the objective itself.
+        for src in [
+            "o.. z =e= sqr(a); r.. y =g= 1e8*a;",
+            "y.lo = 0; o.. z =e= sqr(a); r.. y =e= 1e8*a;",
+            "o.. z =e= sqr(a); r.. sqr(y) =e= a;",
+            "o.. z =e= sqr(a); r.. y*a =e= 1;",
+            "o.. z =e= sqr(a); r.. 0*y + a =e= 1;",
+            "o.. z =e= sqr(a) + y; r.. y =e= a;",
+            "o.. z =e= sqr(a); r.. y =e= a; q.. y + a =l= 4;",
+            "o.. z =e= sqr(a) + y;",
+            "o.. z =e= a;",
+        ] {
+            let rows = [("o..", "o"), ("r..", "r"), ("q..", "q")]
+                .into_iter()
+                .filter(|(def, _)| src.contains(def))
+                .map(|(_, name)| name)
+                .collect::<Vec<_>>()
+                .join(", ");
+            let (p, _) = generated(&format!("variables z, a, y; equations {rows}; {src}"));
+            let x = vec![1.; p.cols.len()];
+            assert!(without_reports(&p, &x).is_none(), "{src}");
         }
     }
 }
