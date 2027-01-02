@@ -38,6 +38,11 @@ jobs:
         run: |
           rustup toolchain install 1.99.0 --profile minimal -c rustfmt,clippy -t wasm32-unknown-unknown
           rustup default 1.99.0
+      - name: Show the processor
+        # Some solver results differ with and without AVX-512
+        run: |
+          grep -m1 'model name' /proc/cpuinfo
+          grep -m1 -owE 'avx2|avx512f' /proc/cpuinfo
       - name: Check the format
         run: cargo fmt --all --check
       - name: Install IPOPT and build HiGHS
