@@ -81,7 +81,7 @@ impl Interface {
             return Ok(first);
         }
         let feasible = |c: &Candidate| {
-            let x = super::restore_primal(&c.primal, scales);
+            let x = super::restore_primal(&c.primal, scales, 1.);
             super::simplex::feasible(p, &x, 1e-7, true)
         };
         if !integer && !limits.disable_presolve && first.primal.is_empty() {

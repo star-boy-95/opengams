@@ -5,6 +5,14 @@ All notable changes to **OpenGAMS** will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Fixed
+
+- **No wrong optimum with tiny costs (Rust engine).** With costs below 1e-4, and mostly below 1e-8, HiGHS, Clarabel and the built-in simplex method could report `1 Optimal` for a point that is not the minimum. The allowed gap of the check now follows the size of the costs. Where no proof is found, the result is `7 Intermediate Nonoptimal`; with Clarabel this also takes the status from some results that were right. Such small prices and reduced costs are no longer reported as 0 ([#232](https://github.com/star-boy-95/opengams/issues/232)).
+- **A small price next to a very large coefficient** is no longer reported as 0 by Clarabel.
+- **A very large exponent** in an internal exact number now gives no value instead of stopping or wrapping around.
+
 ## [0.8.1] - 2027-01-02
 
 **Please update if you solve `NLP`, `DNLP` or `QCP` models, or relaxed `RMINLP` or `RMIQCP` models, with an objective in the Rust engine.** Version 0.8.0 could report `2 Locally Optimal` for a model that has no minimum. All changes are for the Rust engine unless the entry says otherwise.

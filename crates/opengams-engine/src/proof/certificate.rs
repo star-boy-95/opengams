@@ -318,7 +318,7 @@ pub struct Certificate {
     /// How far a point within the feasibility tolerance may undercut the
     /// proven bound, relative to the size of the objective.
     excess: Q,
-    /// See `cost_unit`. None for the fixed unit of one.
+    /// From `cost_unit` or `tiny_cost`. None for the fixed unit of one.
     unit: Option<f64>,
     small_problem: bool,
 }
@@ -341,6 +341,53 @@ fn cost_unit(p: &Problem) -> Option<f64> {
     let others = terms.iter().filter(|&(&j, _)| j != 0);
     let unit = others.fold(0f64, |u, (_, a)| u.max((a / own).abs()));
     (unit > 0.).then_some(unit.min(1.))
+}
+
+/// A cost below this is too small for the allowed gap of a proof in the
+/// unit of one.
+const TINY_COST: f64 = 1e-4;
+
+/// The smallest cost of a linear model, if it is below `TINY_COST`. Costs are
+/// per unit of the objective, through the equations that define it: a column
+/// passes its cost on if it is free, or if it only links two equations.
+pub(crate) fn tiny_cost(p: &Problem) -> Option<f64> {
+    if p.cols.iter().any(|v| v.integer) {
+        return None;
+    }
+    let mut rows: Vec<Vec<usize>> = vec![Vec::new(); p.cols.len()];
+    for (i, row) in p.rows.iter().enumerate().filter(|(_, r)| r.sense != "n") {
+        for &j in row.affine.as_ref()?.terms.keys() {
+            rows.get_mut(j)?.push(i);
+        }
+    }
+    let passes = |j: usize| {
+        p.cols[j].lo == f64::NEG_INFINITY && p.cols[j].up == f64::INFINITY
+            || rows[j].len() == 2 && rows[j].iter().all(|&i| p.rows[i].sense == "e")
+    };
+    // The cost of every column that passes it on, once it is known.
+    let mut costs = vec![0.; p.cols.len()];
+    *costs.first_mut()? = 1.;
+    let mut reached = vec![0];
+    let mut least = f64::INFINITY;
+    let mut next = 0;
+    while let Some(&from) = reached.get(next) {
+        next += 1;
+        for &i in &rows[from] {
+            let terms = &p.rows[i].affine.as_ref()?.terms;
+            let own = *terms.get(&from)?;
+            for (&j, a) in terms {
+                let cost = costs[from] * (a / own).abs();
+                if costs[j] == 0. && cost > 0. {
+                    least = f64::min(least, cost);
+                    if passes(j) {
+                        costs[j] = cost;
+                        reached.push(j);
+                    }
+                }
+            }
+        }
+    }
+    (least < TINY_COST).then_some(least)
 }
 
 impl Certificate {
@@ -392,6 +439,11 @@ impl Certificate {
             }
             bounds.push(r);
         }
+        // A tiny unit from `cost_unit` already follows the costs.
+        let unit = match unit {
+            Some(u) if u < TINY_COST => Some(u),
+            _ => tiny_cost(p).or(unit),
+        };
         let (tolerance, excess) = Self::gaps(p, objective, unit)?;
         Some(Self {
             rows,

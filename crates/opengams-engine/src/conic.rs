@@ -327,13 +327,14 @@ impl<'a> Model<'a> {
     }
 
     /// The point with its fixed columns and the exact objective.
-    fn point(&self, found: &[f64]) -> Option<Vec<f64>> {
+    fn point(&self, found: &[f64], unit: f64) -> Option<Vec<f64>> {
         let mut x: Vec<f64> = found
             .iter()
             .zip(&self.bounds)
-            .map(|(&x, &(lo, up))| match x {
+            .enumerate()
+            .map(|(j, (&x, &(lo, up)))| match x {
                 _ if lo == up => lo,
-                _ if x.abs() < 1e-12 => 0.,
+                _ if x.abs() < if j == 0 { 1e-12 * unit } else { 1e-12 } => 0.,
                 _ => x,
             })
             .collect();
@@ -344,15 +345,35 @@ impl<'a> Model<'a> {
     }
 
     /// The marginals of the rows and columns as the language reports them.
-    fn marginals(&self, x: &[f64], prices: &[f64], obj_scale: f64) -> Option<(Vec<f64>, Vec<f64>)> {
+    /// `least` is the smallest cost of a linear model, or one.
+    fn marginals(
+        &self,
+        x: &[f64],
+        prices: &[f64],
+        obj_scale: f64,
+        least: Option<f64>,
+    ) -> Option<(Vec<f64>, Vec<f64>)> {
         let mut duals = vec![0.; self.p.rows.len()];
         if let Some((i, a)) = &self.defined {
             duals[*i] = a.recip().to_f64()?;
         }
         let clean = |v: f64, tol: f64| if v.abs() < tol { 0. } else { v };
-        let dual_tol = 1e-11 / obj_scale;
+        let unit = least.unwrap_or(1.);
+        let dual_tol = (1e-11 / obj_scale).min(1e-11 * unit);
+        let red_tol = (1e-10 / obj_scale).min(1e-10 * unit);
         for (c, &u) in self.constraints.iter().zip(prices) {
-            duals[c.row] = clean(-self.sign * c.side * u, dual_tol);
+            let mut price = clean(-self.sign * c.side * u, dual_tol);
+            // Against a large coefficient, a small price of a binding row
+            // of a linear model still moves a reduced cost.
+            if price == 0. && u != 0. && least.is_some() {
+                let row = &self.p.rows[c.row];
+                let at = row.evaluate(x)?;
+                let binding = c.equality || at.value.abs() <= 1e-7 * row.rhs.abs().max(1.);
+                if binding && at.gradient.values().any(|g| (u * g).abs() >= red_tol) {
+                    price = -self.sign * c.side * u;
+                }
+            }
+            duals[c.row] = price;
         }
         let mut reduced = vec![0.; x.len()];
         let mut size = vec![0f64; x.len()];
@@ -367,7 +388,6 @@ impl<'a> Model<'a> {
                 }
             }
         }
-        let red_tol = 1e-10 / obj_scale;
         for (v, s) in reduced.iter_mut().zip(size) {
             *v = clean(*v, red_tol.max(1e-12 * s));
         }
@@ -488,13 +508,14 @@ pub(crate) fn linear(p: &Problem, s: &Solve) -> Result<Solution> {
     if !matches!(found.end, End::Solved | End::Iterations | End::Time) {
         return Ok(out);
     }
-    let Some(x) = m.point(&found.primal) else {
+    let unit = crate::proof::certificate::tiny_cost(p).unwrap_or(1.);
+    let Some(x) = m.point(&found.primal, unit) else {
         (out.model_status, out.solve_status) = (14, 4);
         return Ok(out);
     };
     if ms == 1 {
         let prices = m.prices(&places, &found.prices, obj_scale);
-        let Some((duals, reduced)) = m.marginals(&x, &prices, obj_scale) else {
+        let Some((duals, reduced)) = m.marginals(&x, &prices, obj_scale, Some(unit)) else {
             (out.model_status, out.solve_status) = (12, 4);
             return Ok(out);
         };
@@ -987,7 +1008,7 @@ fn solve_with_bounds(p: &Problem, s: &Solve, bounds: Vec<(f64, f64)>) -> Result<
     let status = status_of(p, &m, &found);
     let mut out = match found.end {
         End::Solved | End::Iterations | End::Time => {
-            let Some(x) = m.point(&found.primal) else {
+            let Some(x) = m.point(&found.primal, 1.) else {
                 return Ok(verdict(14, 4, status));
             };
             let (ms, ss) = match found.end {
@@ -1003,7 +1024,7 @@ fn solve_with_bounds(p: &Problem, s: &Solve, bounds: Vec<(f64, f64)>) -> Result<
                     out.message += &why;
                     (out.model_status, out.solve_status) = (7, 4);
                 }
-                if let Some((duals, reduced)) = m.marginals(&x, &prices, obj_scale) {
+                if let Some((duals, reduced)) = m.marginals(&x, &prices, obj_scale, None) {
                     (out.duals, out.reduced) = (duals, reduced);
                 }
             }
@@ -1033,7 +1054,7 @@ fn solve_with_bounds(p: &Problem, s: &Solve, bounds: Vec<(f64, f64)>) -> Result<
                 _ if m.reading == Reading::Rounded => (7, 4),
                 End::Solved
                     if m.improves(s, &clock) == Some(true)
-                        && m.point(&start.primal).is_some_and(|x| m.holds(&x, s)) =>
+                        && m.point(&start.primal, 1.).is_some_and(|x| m.holds(&x, s)) =>
                 {
                     (3, 1)
                 }

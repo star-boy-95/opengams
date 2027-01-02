@@ -16,6 +16,10 @@ pub(super) struct Decimal {
     minus_zero: bool,
 }
 
+/// A power has no value beyond this, so that later sums and differences of
+/// exponents stay far from overflow.
+const LARGEST_EXPONENT: u32 = i32::MAX as u32 / 4;
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum Side {
     Lower,
@@ -223,7 +227,7 @@ impl Decimal {
     pub fn mul(&self, b: &Self, c: Context, side: Side) -> Option<Self> {
         Self::new(
             &self.coefficient * &b.coefficient,
-            self.exponent + b.exponent,
+            self.exponent.checked_add(b.exponent)?,
             self.sign() != b.sign(),
         )
         .rounded(c, side)
@@ -242,10 +246,10 @@ impl Decimal {
         } else {
             (self.coefficient.clone(), &b.coefficient * &*ten(-k))
         };
-        let mut exponent = self.exponent - b.exponent - k;
+        let mut exponent = self.exponent.checked_sub(b.exponent)?.checked_sub(k)?;
         if a.abs() >= d.abs() * &*ten(c.0) {
             d *= 10;
-            exponent += 1;
+            exponent = exponent.checked_add(1)?;
         }
         Self::new(quotient(&a, &d, side), exponent, neg).rounded(c, side)
     }
@@ -254,11 +258,11 @@ impl Decimal {
         if n > 4096 || self.coefficient.bits().saturating_mul(n as u64) > 16_384 {
             return None;
         }
-        Some(Self::new(
-            self.coefficient.pow(n),
-            self.exponent.checked_mul(n as i32)?,
-            false,
-        ))
+        let exponent = self
+            .exponent
+            .checked_mul(n as i32)
+            .filter(|e| e.unsigned_abs() <= LARGEST_EXPONENT)?;
+        Some(Self::new(self.coefficient.pow(n), exponent, false))
     }
     pub fn function(&self, op: Unary, c: Context) -> Option<Self> {
         let (digits, e) = decimal_function(&self.text(), op, c.0 as usize)?;
@@ -300,6 +304,21 @@ mod tests {
             let digits = value.to_string().len() as i32;
             assert_eq!(Decimal::new(value, 0, false).digits(), digits);
         }
+    }
+    #[test]
+    fn an_exponent_that_overflows_gives_no_value() {
+        let c = Context(40);
+        let one = Decimal::integer(1);
+        // ((a**4096)**4)**(-4096) with a = 1e-32 has the exponent -2^31.
+        let a = Decimal::new(1.into(), -32, false);
+        let power = a.pow(4096).unwrap().pow(4).unwrap();
+        assert!(power.pow(4096).is_none());
+        let lowest = Decimal::new(1.into(), i32::MIN, false);
+        let highest = Decimal::new(1.into(), i32::MAX, false);
+        assert!(one.div(&lowest, c, Lower).is_none());
+        assert!(lowest.div(&highest, c, Lower).is_none());
+        assert!(lowest.mul(&lowest, c, Lower).is_none());
+        assert!(highest.mul(&highest, c, Upper).is_none());
     }
     #[test]
     fn exact_conversion_and_signed_directed_rounding() {

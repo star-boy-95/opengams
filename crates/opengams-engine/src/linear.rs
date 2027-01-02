@@ -451,11 +451,13 @@ fn external(p: &Problem, s: &Solve, interface: Interface, rate: &Rate) -> Result
     Ok((out, confirmed.unwrap_or(true)))
 }
 
-fn restore_primal(values: &[f64], scales: &scaling::Scales) -> Vec<f64> {
+/// The objective is rounding noise only below 1e-12 of `unit`.
+fn restore_primal(values: &[f64], scales: &scaling::Scales, unit: f64) -> Vec<f64> {
     let mut x: Vec<_> = values
         .iter()
         .zip(&scales.cols)
-        .map(|(&x, &scale)| clean(x, 1e-12) / scale)
+        .enumerate()
+        .map(|(j, (&x, &scale))| clean(x, if j == 0 { 1e-12 * unit } else { 1e-12 }) / scale)
         .collect();
     if let Some(z) = x.first_mut() {
         *z += scales.shift.map_or(0.0, |(_, shift)| shift);
@@ -594,7 +596,8 @@ pub(crate) fn raw(p: &Problem, s: &Solve, interface: Interface) -> Result<Soluti
     if c.primal.len() != p.cols.len() {
         return Err(gap("HiGHS returned no primal solution"));
     }
-    out.primal = restore_primal(&c.primal, &scales);
+    let unit = crate::proof::certificate::tiny_cost(p).unwrap_or(1.);
+    out.primal = restore_primal(&c.primal, &scales, unit);
     let z = out.primal[0];
     out.objective = Some(z);
     if !integer && model_status == 1 {
@@ -609,7 +612,7 @@ pub(crate) fn raw(p: &Problem, s: &Solve, interface: Interface) -> Result<Soluti
                 if interface == Interface::Scipy && !lo.is_finite() && !up.is_finite() {
                     0.
                 } else {
-                    clean(sign * v, 1e-10) * k
+                    clean(sign * v, 1e-10 * unit) * k
                 }
             })
             .collect();
@@ -619,7 +622,7 @@ pub(crate) fn raw(p: &Problem, s: &Solve, interface: Interface) -> Result<Soluti
         }
         for (&(i, direction), v) in rows.iter().zip(c.duals) {
             if p.rows[i].sense != "n" {
-                out.duals[i] = clean(sign * direction * v, 1e-11) / scales.rows[i];
+                out.duals[i] = clean(sign * direction * v, 1e-11 * unit) / scales.rows[i];
             }
         }
     }
@@ -677,6 +680,81 @@ mod tests {
                 s["solve_status"] == 4 || s["model_status"] == 1 && s["objective"] == 1.,
                 "{out}"
             );
+        }
+    }
+
+    /// The status, value and prices of one solve.
+    fn lp(solver: &str, rows: &str) -> Value {
+        let mut out = run(&Job {
+            source: format!(
+                "option lp={solver}; positive variables x, y, w; variables z, q;
+                 equations o, o2, c; {rows}"
+            ),
+            ..Job::default()
+        });
+        out["solves"][0].take()
+    }
+
+    fn confirmed(s: &Value) -> bool {
+        s["model_status"] == 1 && s["solve_status"] == 1
+    }
+
+    #[test]
+    fn a_tiny_cost_is_confirmed_only_at_the_minimum() {
+        // The minimum of a x + b y with x + y >= demand is the lower cost
+        // times the demand. Every form states the same model.
+        let mut seed = 232_u64;
+        let mut draw = |n: u64| {
+            seed = seed.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1);
+            (seed >> 33) % n
+        };
+        for case in 0..60 {
+            let power = 4 + draw(10);
+            let [a, b] = [1 + draw(9), 1 + draw(9)];
+            let demand = [1, 3, 10][draw(3) as usize];
+            let costs = format!("{a}e-{power}*x + {b}e-{power}*y");
+            let (declared, rows) = match case % 4 {
+                0 => ("o, c", format!("o.. z =e= {costs};")),
+                1 => ("o, o2, c", format!("o.. z =e= q; o2.. q =e= {costs};")),
+                2 => ("o, c", format!("o.. z =g= {costs};")),
+                _ => ("o, c", format!("o.. z =e= {costs} + w;")),
+            };
+            let source = format!(
+                "{rows} c.. x + y =g= {demand}; model m /{declared}/; solve m using lp min z;"
+            );
+            let best = (a.min(b) * demand) as f64 / 10f64.powi(power as i32);
+            for solver in ["simplex", "highs", "clarabel"] {
+                if solver == "highs" && !opengams_native::HAS_HIGHS {
+                    continue;
+                }
+                let s = lp(solver, &source);
+                if solver == "simplex" {
+                    assert!(confirmed(&s), "{source} {s}");
+                }
+                if confirmed(&s) {
+                    let z = s["objective"].as_f64().unwrap();
+                    assert!((z - best).abs() <= 1e-6 * best, "{solver} {source} {s}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_small_price_next_to_a_large_coefficient_is_kept() {
+        for solver in ["simplex", "highs", "clarabel"] {
+            if solver == "highs" && !opengams_native::HAS_HIGHS {
+                continue;
+            }
+            for c in ["1e11*x =e= 1e11", "1e11*x =g= 1e11"] {
+                let s = lp(
+                    solver,
+                    &format!("o.. z =e= 1e-4*x; c.. {c}; model m /o, c/; solve m using lp min z;"),
+                );
+                assert!(confirmed(&s), "{solver} {s}");
+                let price = s["duals"][1].as_f64().unwrap();
+                assert!((price - 1e-15).abs() <= 1e-21, "{solver} {s}");
+                assert_eq!(s["reduced_costs"][1], 0., "{solver} {s}");
+            }
         }
     }
 

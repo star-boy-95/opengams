@@ -122,7 +122,7 @@ impl Relaxation {
         };
         if out.model_status == 1 {
             let sign = Interface::Highs.objective_sign(self.s.maximize);
-            out.primal = restore_primal(&found.primal, &self.scales);
+            out.primal = restore_primal(&found.primal, &self.scales, 1.);
             out.objective = Some(*out.primal.first()?);
             let duals = found.duals.iter().zip(&self.scales.rows);
             out.duals = duals.map(|(d, k)| clean(sign * d, 1e-11) / k).collect();
