@@ -5,6 +5,25 @@ All notable changes to **OpenGAMS** will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.8.1] - 2027-01-02
+
+**Please update if you solve `NLP`, `DNLP` or `QCP` models with an objective in the Rust engine.** Version 0.8.0 could report `2 Locally Optimal` for a model that has no minimum. All changes are for the Rust engine unless the entry says otherwise.
+
+### Fixed
+
+- **No wrong optimum where the objective only flattens out.** `min z` with `z =e= exp(-x)` has no minimum, because `z` falls forever. 0.8.0 reported `2 Locally Optimal` from most starts. After a solve of an `NLP`, `DNLP` or `QCP`, a second and independent check now looks only at the model as written and at the levels, not at what the solver says. It can withdraw `2 Locally Optimal`, never grant it. The result is then `7 Intermediate Nonoptimal`, or `6 Intermediate Infeasible` if the levels violate the model. **If a model that ended with 2 now ends with 7, see [what the model status means](docs/GETTING_STARTED.md#what-the-model-status-means).** A result that stops just short of the optimum loses the 2 as well; among the published programs we test, this happens in 8 solves of one climate model. In rare cases the check withdraws a 2 that was right, because it cannot prove it; the levels stay the same. Some rare models still get a wrong 2, as they did in 0.8.0: where an equation with very large numbers only reports a value ([#224](https://github.com/star-boy-95/opengams/issues/224)), one form with the built-in solver ([#222](https://github.com/star-boy-95/opengams/issues/222)), and some nonconvex quadratic models ([#226](https://github.com/star-boy-95/opengams/issues/226)).
+- **Tiny objectives in `QCP` models with Clarabel.** With an objective of about 1e-10, a point could be confirmed although its objective was several percent too high; 9% in one of our tests.
+- **`$declareAndLoad` (both engines)** loads a set that is its own domain, as `i(i)`, and a set over an alias of `*`, also if the set is declared before.
+
+### Changed
+
+- **Models that are solved again and again take less time**, such as recursive-dynamic CGE models. The engine keeps the structure of the equations between the solves of a loop and updates only the numbers. A loop in which other numbers are zero at every solve gains nothing from this and can take about 10% longer than with 0.8.0. The Ghana baseline of MANAGE (36 years, 39 solves) took 83 seconds with 0.8.0 and takes 53 seconds now, on the same computer.
+- **Large `QCP` models** with more than 500 equations try Clarabel first with the automatic solver choice. Its solution counts only if it is proven; otherwise IPOPT solves the model as before. To skip this step, name the solver: `option qcp = ipopt;`.
+
+### Added
+
+- **OpenGAMS in the browser, for testing.** The folder `web` of the source code has a page that runs models in Chrome without installation and, after the first visit, without internet. It is not part of the packages on PyPI. See [OpenGAMS in the browser](docs/BROWSER_WASM.md).
+
 ## [0.8.0] - 2027-01-01
 
 **OpenGAMS now runs programs in the Rust engine by default.** `pip install --upgrade opengams` installs it on Windows, macOS and most Linux systems ([which computers](docs/GETTING_STARTED.md#which-computers-get-which-engine)). The commands are the same, and most models run without a change. If Rust lacks something, OpenGAMS switches to the Python engine where it is safe to start again, and says so. To go back, set `OPENGAMS_BACKEND=python`. The [Rust engine guide](docs/RUST_ENGINE.md) lists the differences and the [known limits](docs/RUST_ENGINE.md#known-limits).

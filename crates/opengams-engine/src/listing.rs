@@ -106,7 +106,7 @@ impl Runtime<'_> {
             shown.header = true;
             let _ = writeln!(
                 output,
-                "{RULE}\nOpenGAMS 0.8.0   Open-Source General Algebraic Modeling System"
+                "{RULE}\nOpenGAMS 0.8.1   Open-Source General Algebraic Modeling System"
             );
             if !self.source.title.is_empty() {
                 let _ = writeln!(output, "Title: {}", self.source.title);
