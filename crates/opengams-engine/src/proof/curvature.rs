@@ -130,15 +130,27 @@ pub(crate) fn convex_objective(p: &Problem, maximize: bool, expired: impl Fn() -
         }
         // In k*z + q(x) = b, z bends the other way than q if k is positive.
         let turn = slope.is_positive() != maximize;
-        let entries = form.quad.iter().map(|(&[i, j], value)| {
-            let value = if i == j { value + value } else { value.clone() };
-            ([i, j], if turn { -value } else { value })
-        });
-        if !nonnegative(entries, &expired) {
+        if !nonnegative(hessian(&form, turn), &expired) {
             return false;
         }
     }
     true
+}
+
+fn hessian(form: &Form, negative: bool) -> impl Iterator<Item = ([usize; 2], Q)> + '_ {
+    form.quad.iter().map(move |(&[i, j], value)| {
+        let value = if i == j { value + value } else { value.clone() };
+        ([i, j], if negative { -value } else { value })
+    })
+}
+
+/// Whether a quadratic row is convex, or concave if not `up`, by the coefficients as
+/// written.
+pub(crate) fn bends(p: &Problem, row: &Row, up: bool, expired: impl Fn() -> bool) -> bool {
+    let mut budget = 1_000_000;
+    Form::with_numbers(&row.expression, &p.cols, &mut budget, decimal)
+        .and_then(|form| squares_expanded(form, &mut budget))
+        .is_some_and(|form| nonnegative(hessian(&form, !up), expired))
 }
 
 /// A zero pivot is admissible only if the rest of that row vanishes.
