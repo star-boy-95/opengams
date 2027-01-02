@@ -304,4 +304,94 @@ mod tests {
         assert_eq!(solve["model_status"], 7, "{out}");
         assert_eq!(solve["solve_status"], 4);
     }
+
+    #[test]
+    fn power_of_two_rescaling_metamorphic_invariants() {
+        if !available() {
+            return;
+        }
+        let go = |source: String| {
+            run(&Job {
+                source,
+                ..Default::default()
+            })["solves"][0]
+                .clone()
+        };
+        for (sx, sr, so) in [
+            (1., 1., 1.),
+            (64., 1. / 64., 64.),
+            (1. / 64., 64., 1. / 64.),
+            (4096., 1. / 4096., 1. / 1024.),
+            (1. / 4096., 4096., 1024.),
+        ] {
+            let s = go(format!(
+                "variables z,x,y; x.lo=0; x.up={}; x.l={}; y.l={}; equations o,c;
+                 o.. z=e={so}*(sqr({sx}*x-2)+0.5*sqr({sx}*y-1)); c.. {sr}*({sx}*x+{sx}*y)=e={sr}*4;
+                 model m/all/; solve m using nlp min z;",
+                10. / sx,
+                1. / sx,
+                1. / sx
+            ));
+            let (x, y) = (
+                s["primal"][1].as_f64().unwrap() * sx,
+                s["primal"][2].as_f64().unwrap() * sx,
+            );
+            assert!(
+                s["model_status"] == 2 && (x - 7. / 3.).abs() < 1e-6 && (y - 5. / 3.).abs() < 1e-6,
+                "{s}"
+            );
+        }
+        for sc in [1. / 4096., 1. / 64., 1., 64., 4096.] {
+            let st = go(format!(
+                "variables z,x; x.lo=0; x.up=1; equations o,c1,c2; o.. z=e={sc}*sqr(x);
+                 c1.. {sc}*x=g={sc}*2; c2.. {sc}*x=l={sc}*1; model m/all/; solve m using nlp min z;"
+            ))["model_status"]
+                .as_i64()
+                .unwrap();
+            assert!(
+                !matches!(st, 1 | 2 | 16),
+                "promoted infeasible at {sc}: {st}"
+            );
+            let s = go(format!(
+                "variables z,x,y; x.lo=-1; x.up=1; y.lo=-1; y.up=1; x.l=0; y.l=0;
+                 equation o; o.. z=e={sc}*(sqr(x)-sqr(y)); model m/all/; solve m using nlp min z;"
+            ));
+            assert!(
+                s["model_status"] != 2 || s["primal"][2].as_f64().unwrap().abs() > 0.5,
+                "{sc}: {s}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_plan_in_tiny_units_is_solved_and_a_vanishing_slope_gets_no_wrong_optimum() {
+        if !available() {
+            return;
+        }
+        let go = |s: &str| {
+            run(&Job {
+                source: s.into(),
+                ..Default::default()
+            })["solves"][0]
+                .clone()
+        };
+        let s = go(
+            "set t/1*10/; variables loss,x(t),u(t),rep(t); equations o,e(t),r(t);
+             o.. loss =e= sum(t, sqr(x(t)) + 0.5*sqr(u(t)));
+             e(t).. x(t) =e= 0.8*x(t-1) - 0.5*u(t) + 5e-5$(ord(t)=1);
+             r(t).. rep(t) =e= 2*x(t) + u(t); u.lo(t) = -1; u.up(t) = 1.5e-5;
+             model m/all/; solve m using nlp min loss;",
+        );
+        let loss = s["objective"].as_f64().unwrap();
+        assert!(
+            s["model_status"] == 2 && (loss / 3.1390060053e-9 - 1.).abs() < 1e-5,
+            "{s}"
+        );
+        let ill = go("variables z,x; x.l=1; x.lo=-10; x.up=10; equation o;
+             o.. z =e= 1e6 + 1e-18*sqr(x - 3); model m/all/; solve m using nlp min z;");
+        assert!(
+            ill["model_status"] != 2 || (ill["primal"][1].as_f64().unwrap() - 3.).abs() < 1e-3,
+            "{ill}"
+        );
+    }
 }
