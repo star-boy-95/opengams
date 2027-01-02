@@ -589,14 +589,49 @@ mod tests {
              labour.. north + south =e= l('farm');
              l.lo(i)=0.001; k.lo(i)=0.001; y.lo(i)=0.001; k.up(i)=0.4;
              l.l(i)=1; k.l(i)=0.4; y.l(i)=1;
-             Model m/all/; Solve m using nlp min cost;";
-        let Some(s) = find(source) else { return };
-        assert_eq!(s["model_status"], 2, "{s}");
+             Model test/all/;";
+        // Whether a solver drifts, and then gets a verdict, depends on the
+        // processor. An optimum has to have the sum.
+        let Some(s) = find(&format!("{source} Solve test using nlp min cost;")) else {
+            return;
+        };
         let x = |j: usize| s["primal"][j].as_f64().unwrap();
         let names: Vec<_> = s["columns"].as_array().unwrap().iter().collect();
         let at = |name: &str| names.iter().position(|c| c[0] == name).unwrap();
-        let (north, south) = (x(at("north")), x(at("south")));
-        assert!((north + south - x(at("l"))).abs() < 1e-6, "{s}");
+        if s["model_status"] == 2 {
+            let (north, south) = (x(at("north")), x(at("south")));
+            assert!((north + south - x(at("l"))).abs() < 1e-6, "{s}");
+        }
+        // The repair, from the point to which IPOPT drifts with some
+        // processors. north and south have lost their sum there.
+        let (p, solve) = crate::nonlinear::newton::tests::with_objective(source, "nlp", "cost");
+        let names: Vec<_> = p.cols.iter().map(|c| c.name.as_str()).collect();
+        let order = ["cost", "l", "k", "l", "k", "y", "y", "north", "south"];
+        assert_eq!(names, order);
+        let far = 17773816445072.887;
+        let drifted = crate::results::Solution {
+            model_status: 2,
+            solve_status: 1,
+            primal: vec![
+                12.9787543363,
+                1.419892498656345,
+                0.4,
+                8.366217046909853,
+                0.4,
+                0.9374999998491136,
+                0.9374999998474172,
+                -far,
+                17773816445074.305,
+            ],
+            // The checks look for the prices anew.
+            reduced: vec![0.; p.cols.len()],
+            duals: vec![0.; p.rows.len()],
+            ..Default::default()
+        };
+        let found = super::settled(&p, &solve, drifted, 30.);
+        let x = &found.primal;
+        assert_eq!(found.model_status, 2, "{x:?}");
+        assert!((x[7] + x[8] - x[1]).abs() < 1e-6, "{x:?}");
     }
 
     /// Here the model itself asks for the large levels.

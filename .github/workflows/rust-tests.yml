@@ -1,0 +1,87 @@
+name: Rust tests
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths: &paths
+      - 'crates/**'
+      - 'Cargo.*'
+      - 'packages/opengams-fast/build.py'
+      - '.github/workflows/rust-tests.yml'
+  pull_request:
+    branches: [main]
+    paths: *paths
+permissions:
+  contents: read
+concurrency:
+  group: rust-tests-${{ github.ref }}
+  cancel-in-progress: true
+jobs:
+  # The steps of crates/check.sh, apart from the comparison with the Python engine, which needs a reference copy.
+  engine:
+    name: Engine (fmt, clippy, tests, wasm)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    env:
+      CARGO_INCREMENTAL: '0'
+      OMP_NUM_THREADS: '1'
+      OPENBLAS_NUM_THREADS: '1'
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: '3.12'
+      - name: Install Rust
+        # A fixed version, as a new clippy can have new warnings
+        run: |
+          rustup toolchain install 1.99.0 --profile minimal -c rustfmt,clippy -t wasm32-unknown-unknown
+          rustup default 1.99.0
+      - name: Show the processor
+        # Some solver results differ with and without AVX-512
+        run: |
+          grep -m1 'model name' /proc/cpuinfo
+          grep -m1 -owE 'avx2|avx512f' /proc/cpuinfo
+      - name: Check the format
+        run: cargo fmt --all --check
+      - name: Install IPOPT and build HiGHS
+        # MPFR is part of the runner. Without these, many tests end early and still pass.
+        run: |
+          pip install --no-deps opengams-ipopt==0.6.5
+          ipopt=$(python -c 'import opengams_ipopt, pathlib; print(pathlib.Path(opengams_ipopt.__file__).parent / "_libs/libipopt.so.3")')
+          test -f "$ipopt"
+          mkdir "$RUNNER_TEMP/highs"
+          PYTHONPATH=packages/opengams-fast python -c 'import build, pathlib, sys; build.highs(pathlib.Path(sys.argv[1]))' "$RUNNER_TEMP/highs"
+          echo "OPENGAMS_IPOPT_LIB=$ipopt" >> "$GITHUB_ENV"
+          echo "OPENGAMS_HIGHS_DIR=$RUNNER_TEMP/highs" >> "$GITHUB_ENV"
+      - name: The engine finds IPOPT, HiGHS and MPFR
+        run: |
+          cargo build --locked --bin ogrun
+          cat > "$RUNNER_TEMP/nlp.gms" <<'GMS'
+          variables x, z; equation o; o.. z =e= exp(-x); model m /all/; solve m using nlp min z;
+          GMS
+          cat > "$RUNNER_TEMP/mip.gms" <<'GMS'
+          option mip = highs; integer variable x; variable z; equations o, c; o.. z =e= x; c.. 2*x =g= 3;
+          model m /all/; solve m using mip min z;
+          GMS
+          for model in nlp mip; do target/debug/ogrun "$RUNNER_TEMP/$model.gms" > "$RUNNER_TEMP/$model.json"; done
+          python - <<'PY'
+          import json, os
+          for model, expected in (("nlp", ("ipopt", 7)), ("mip", ("highs", 1))):
+              with open(f"{os.environ['RUNNER_TEMP']}/{model}.json") as file:
+                  (solve,) = json.load(file)["solves"]
+              found = solve["solver"], solve["model_status"]
+              print(model, found)
+              # Only with MPFR does the NLP without a minimum lose status 2
+              assert found == expected, expected
+          PY
+      - name: Clippy
+        run: cargo clippy --locked --workspace --all-targets -- -D warnings
+      - name: Tests
+        run: cargo test --locked --workspace
+      - name: Check the browser builds
+        run: |
+          cargo check --locked --target wasm32-unknown-unknown -p opengams-engine --no-default-features --lib
+          cargo check --locked --target wasm32-unknown-unknown -p opengams-engine --lib
+          cargo check --locked --target wasm32-unknown-unknown -p opengams-web --features solvers

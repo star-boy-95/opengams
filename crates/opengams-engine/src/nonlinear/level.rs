@@ -1711,10 +1711,29 @@ mod tests {
             f2.. 1.25*(0.7*1.7e9+0.4*5.4e9) =e= (0.7*x*w**0.3*r**0.7+0.4*z*w**0.6*r**0.4)/r;
             z1.. p =e= w**0.3*r**0.7; z2.. q =e= w**0.6*r**0.4;
             i.. y*(1-1e-9) =e= w*(0.3*1.7e9+0.6*5.4e9)+r*1.25*(0.7*1.7e9+0.4*5.4e9);
-            model c/all/; solve c using cns;";
-        for (status, x) in values(source) {
-            assert_ne!(status, 16, "{x:?}");
-        }
+            model test/all/;";
+        let (p, solve) = crate::nonlinear::newton::tests::with_objective(source, "cns", "");
+        let names: Vec<_> = p.cols.iter().map(|c| c.name.as_str()).collect();
+        assert_eq!(names, ["x", "p", "y", "z", "q", "w", "r"]);
+        // The guard on short prices in `firm`: a "solved" at this point is
+        // taken back. Where a solver ends depends on the processor.
+        let drifted = crate::results::Solution {
+            model_status: 16,
+            solve_status: 1,
+            primal: vec![
+                1987399231.4443865,
+                4.045360472040786e-17,
+                3.357779025332394e-7,
+                5904158678.584736,
+                4.3254336663045224e-17,
+                4.729268222762966e-17,
+                3.78341239317256e-17,
+            ],
+            ..Default::default()
+        };
+        let until = super::Deadline::new(&p, crate::clock::Instant::now());
+        let found = super::settled(&p, &solve, drifted, false, (&|_| None, until));
+        assert_ne!(found.model_status, 16, "{found:?}");
     }
 
     #[test]
