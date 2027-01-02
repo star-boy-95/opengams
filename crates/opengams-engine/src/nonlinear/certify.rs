@@ -918,13 +918,32 @@ struct TangentSpace {
 /// one that runs out of time, keeps the verdict of the first look.
 pub(crate) fn certify(p: &Problem, s: &Solve, x: &[f64]) -> CertVerdict {
     let started = Instant::now();
+    // A value that is only reported has its own scale and slopes, which are those of no
+    // direction of the problem. A point of a model with such values is judged twice,
+    // with and without them, and the second judgement can only withdraw the first.
+    let Some((q, y)) = without_reports(p, x) else {
+        return judge(p, s, x, true, started);
+    };
+    let full = judge(p, s, x, false, started);
+    if matches!(full, CertVerdict::Certified(_)) {
+        // All rows hold.
+        let bare = judge(&q, s, &y, true, started);
+        if !matches!(bare, CertVerdict::Certified(_)) {
+            return bare;
+        }
+    }
+    full
+}
+
+/// `tails`: also refuse a point from which a slope keeps its sign, see `falls_on`.
+fn judge(p: &Problem, s: &Solve, x: &[f64], tails: bool, started: Instant) -> CertVerdict {
     let late = |work: usize| work > FACTOR_WORK_LIMIT || out_of_time(p, started);
-    let first = certify_inner(p, s, x, true, false, started);
+    let first = certify_inner(p, s, x, true, false, tails, started);
     if matches!(
         first,
         CertVerdict::FeasibleNonoptimal(_) | CertVerdict::Infeasible(_)
     ) {
-        let second = certify_inner(p, s, x, true, true, started);
+        let second = certify_inner(p, s, x, true, true, tails, started);
         if matches!(second, CertVerdict::Certified(_)) && feasible_beside(p, x, &late) {
             return second;
         }
@@ -942,6 +961,7 @@ fn certify_inner(
     x: &[f64],
     allow_kink_branches: bool,
     again: bool,
+    tails: bool,
     started: Instant,
 ) -> CertVerdict {
     let budget_reason: Cell<Option<&'static str>> = Cell::new(None);
@@ -966,10 +986,6 @@ fn certify_inner(
             return CertVerdict::Indeterminate(RejectReason::PrimalIndeterminate(detail));
         }
     }
-    // All rows hold. A value that is only reported has no say in whether the point is
-    // a minimum: its own scale and slopes are those of no direction of the problem.
-    let reduced = without_reports(p, x);
-    let (p, x) = reduced.as_ref().map_or((p, x), |(q, y)| (q, y.as_slice()));
     let n = p.cols.len();
     let fixed: Vec<bool> = p.cols.iter().map(|v| v.lo == v.up).collect();
     let not_convex = || {
@@ -1068,7 +1084,7 @@ fn certify_inner(
             let mut unfinished: Option<&'static str> = None;
             let mut failed = false;
             for b in &branches {
-                match certify_inner(b, s, x, false, false, started) {
+                match certify_inner(b, s, x, false, false, tails, started) {
                     CertVerdict::Certified(_) => {}
                     CertVerdict::BudgetUnfinished(why) => {
                         unfinished.get_or_insert(why);
@@ -1166,7 +1182,7 @@ fn certify_inner(
         &budget_reason,
     ) {
         Ok(None) => {
-            let tail = (!graph.quadratic())
+            let tail = (tails && !graph.quadratic())
                 .then(|| ctx.falls_on(&mut graph, &dual, &grad, &unsettled, h_at_x.as_deref()));
             match tail.flatten() {
                 Some(j) => {
@@ -5040,7 +5056,7 @@ mod tests {
                         _ => cost * side * (top - gap),
                     })
                     .collect();
-                let main = certify_inner(&p, &s, &x, true, false, Instant::now());
+                let main = certify_inner(&p, &s, &x, true, false, false, Instant::now());
                 let case = format!("{top:e} {gap:e} {need:e} {side} {cost} {maximize}");
                 assert!(!matches!(main, CertVerdict::Certified(_)), "{case}");
                 assert_eq!(feasible_beside(&p, &x, &|_| false), right, "{case}");
