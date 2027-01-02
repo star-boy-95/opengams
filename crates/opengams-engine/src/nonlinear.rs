@@ -1054,9 +1054,18 @@ pub(crate) fn solve_auglag(p: &Problem, s: &Solve) -> Result<Solution> {
 /// Whether a row misses its limit by more than the tolerance, however large
 /// its terms are.
 fn misses(p: &Problem, x: &[f64]) -> bool {
-    let rows = p.rows.iter().filter(|r| r.sense != "n");
-    rows.filter_map(|r| Some((r, crate::proof::written_range(p, r, x)?)))
-        .any(|(r, [lo, hi])| r.sense != "g" && lo > TOL || r.sense != "l" && hi < -TOL)
+    p.rows.iter().filter(|r| r.sense != "n").any(|r| {
+        if let Some([lo, hi]) = crate::mcp::gradient::value_enclosure(&r.expression, x)
+            && (r.sense == "g" || hi <= TOL)
+            && (r.sense == "l" || lo >= -TOL)
+        {
+            return false;
+        }
+        let Some([lo, hi]) = crate::proof::written_range(p, r, x) else {
+            return false;
+        };
+        r.sense != "g" && lo > TOL || r.sense != "l" && hi < -TOL
+    })
 }
 
 /// With a fixed objective nothing but the equations confirms a point, and a
