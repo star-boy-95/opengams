@@ -448,11 +448,7 @@ fn slopes_into(s: &mut Scratch, ops: &[Step], x: &[f64]) -> Option<()> {
         }
         let g = s.slope[k];
         if let Step::Column(j) = node.step {
-            if let Some((_, old)) = s.raw_grad.iter_mut().find(|(col, _)| *col == j) {
-                *old = add(*old, g)?;
-            } else {
-                s.raw_grad.push((j, g));
-            }
+            s.raw_grad.push((j, g));
             continue;
         }
         let step = node.step;
@@ -506,8 +502,17 @@ fn slopes_into(s: &mut Scratch, ops: &[Step], x: &[f64]) -> Option<()> {
             };
         }
     }
+    // Stable, so that the slopes of a column add up in the order found.
+    s.raw_grad.sort_by_key(|&(j, _)| j);
     s.final_grad.clear();
-    for &(j, [lo, hi]) in &s.raw_grad {
+    let mut at = 0;
+    while let Some(&(j, mut sum)) = s.raw_grad.get(at) {
+        at += 1;
+        while let Some(&(_, g)) = s.raw_grad.get(at).filter(|(k, _)| *k == j) {
+            sum = add(sum, g)?;
+            at += 1;
+        }
+        let [lo, hi] = sum;
         let least = if lo > 0. {
             lo
         } else if hi < 0. {
@@ -574,6 +579,18 @@ mod tests {
         assert!(slopes(&lost, &[1.]).is_none());
         assert!(slopes(&[Column(0), Function("exp")], &[1e3]).is_none());
         assert!(slopes(&[Number(0.), Column(0), Binary(Op::Div)], &[0.]).is_none());
+    }
+
+    #[test]
+    fn the_slopes_of_a_repeated_column_add_up() {
+        // x + y + 4*x + 2*y + x
+        let mut row = vec![Column(1), Column(0), Binary(Op::Add)];
+        for (c, j) in [(4., 1), (2., 0), (1., 1)] {
+            row.extend([Number(c), Column(j), Binary(Op::Mul), Binary(Op::Add)]);
+        }
+        let g = slopes(&row, &[3., 5.]).unwrap();
+        assert_eq!(g.len(), 2);
+        assert!((g[&0] - 3.).abs() < 1e-12 && (g[&1] - 6.).abs() < 1e-12);
     }
 
     #[test]

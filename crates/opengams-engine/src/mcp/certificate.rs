@@ -1,6 +1,6 @@
 //! Complementarity is a property of the original rows. A small merit
 //! on a scaled or folded system is never a certificate.
-use super::gradient::{Slopes, value_enclosure};
+use super::gradient::{Slopes, settled, slopes, value_enclosure};
 use crate::algebra::{Step, activity};
 use crate::arithmetic::Op;
 use crate::generate::{Column, Problem, Row, residual::ulp};
@@ -171,12 +171,13 @@ enum Slack {
 }
 
 /// Whether the slopes are unknown, and what the row may miss by.
-fn row_tolerance(p: &Problem, r: &Row, x: &[f64], slack: Slack, need: bool) -> (bool, f64) {
-    let grad = if need {
-        super::gradient::slopes(r, x)
-    } else {
-        Some(Slopes::default())
-    };
+fn row_tolerance(
+    p: &Problem,
+    r: &Row,
+    x: &[f64],
+    slack: Slack,
+    grad: Option<Slopes>,
+) -> (bool, f64) {
     let unknown = grad.is_none();
     let mut grad = grad.unwrap_or_default();
     let mut tol = if unknown {
@@ -244,7 +245,16 @@ fn plainly_passes(
     if slack == Slack::None && !inside && lo <= TOL && hi >= -TOL {
         return false;
     }
-    let (_, tol) = row_tolerance(p, r, x, slack, slack != Slack::None || inside);
+    let grad = if slack != Slack::None || inside {
+        // Slopes that need MPFR cost more than the exact range saves.
+        let Some(grad) = settled(r, x) else {
+            return false;
+        };
+        grad
+    } else {
+        Slopes::default()
+    };
+    let (_, tol) = row_tolerance(p, r, x, slack, Some(grad));
     let (low, high) = window(p, r, x, tol);
     if !(low <= lo && hi <= high) {
         return false;
@@ -289,7 +299,12 @@ fn check(p: &Problem, x: &[f64], slack: Slack, first: bool) -> Option<Failures> 
         // Away from zero only the bound sign can settle the row. Avoid
         // differentiating there during the search.
         let need = slack != Slack::None || lo <= TOL && hi >= -TOL;
-        let (unknown, mut tol) = row_tolerance(p, r, x, slack, need);
+        let grad = if need {
+            slopes(r, x)
+        } else {
+            Some(Slopes::default())
+        };
+        let (unknown, mut tol) = row_tolerance(p, r, x, slack, grad);
         if slack == Slack::Unseen {
             tol += r.hidden(x, [lo, hi]);
         }
@@ -664,6 +679,37 @@ mod tests {
             up,
             initial: lo.max(-1.).min(up.min(1.)),
             integer: false,
+        }
+    }
+
+    #[test]
+    fn a_row_whose_slopes_need_mpfr_is_left_to_its_exact_value() {
+        if !opengams_native::precise::available() {
+            return;
+        }
+        // All are exactly 0, which MPFR shows without any slope.
+        let one = || number(1.);
+        for (expression, at, fast) in [
+            (sub(extremum(column(0), one(), false), one()), 1., false),
+            (unary(sub(column(0), one()), "abs"), 1., false),
+            (
+                sub(extremum(column(0), one(), false), number(1.5)),
+                1.5,
+                true,
+            ),
+            (sub(column(0), one()), 1., true),
+        ] {
+            let p = Problem {
+                cols: vec![variable(0., 2.)],
+                rows: vec![row(expression, Some(0))],
+                ..Default::default()
+            };
+            assert_eq!(
+                compare(&p, &[at], "tie") == 1,
+                fast,
+                "{:?}",
+                p.rows[0].expression
+            );
         }
     }
 
