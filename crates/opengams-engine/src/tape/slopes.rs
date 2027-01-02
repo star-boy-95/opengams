@@ -74,6 +74,31 @@ impl Program {
         Some(result)
     }
 
+    /// Exact 448-bit interval slopes at a single point for the rows wanted,
+    /// keeping `Range` precision before any rounding to binary64.
+    pub(crate) fn point_row_slopes(
+        &self,
+        x: &[f64],
+        wanted: &[bool],
+    ) -> Vec<Option<BTreeMap<usize, Range>>> {
+        let inputs = x.len();
+        let mut out = Vec::with_capacity(self.topology.roots.len());
+        let mut start = inputs;
+        for (i, &root) in self.topology.roots.iter().enumerate() {
+            let end = if root < inputs { start } else { root + 1 };
+            let slopes = if wanted.get(i).copied().unwrap_or(false) {
+                self.actions
+                    .get(start..end)
+                    .and_then(|actions| self.row_slopes(actions, start, root, x, x))
+            } else {
+                None
+            };
+            out.push(slopes);
+            start = end;
+        }
+        out
+    }
+
     fn row_slopes(
         &self,
         actions: &[Action],

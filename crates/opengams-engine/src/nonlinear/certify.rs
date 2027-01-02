@@ -749,6 +749,7 @@ fn check_rows_primal(p: &Problem, x: &[f64], rounding: bool) -> PrimalVerdict {
 }
 
 struct Ctx<'a> {
+    exact_slopes: bool,
     p: &'a Problem,
     sign: f64,
     x: &'a [f64],
@@ -808,17 +809,30 @@ struct TangentSpace {
 pub(crate) fn certify(p: &Problem, s: &Solve, x: &[f64]) -> CertVerdict {
     let started = Instant::now();
     let late = |work: usize| work > FACTOR_WORK_LIMIT || out_of_time(p, started);
-    let first = certify_inner(p, s, x, true, false, started);
+    let first = certify_twice(p, s, x, false, started);
     if matches!(
         first,
         CertVerdict::FeasibleNonoptimal(_) | CertVerdict::Infeasible(_)
     ) {
-        let second = certify_inner(p, s, x, true, true, started);
+        let second = certify_twice(p, s, x, true, started);
         if matches!(second, CertVerdict::Certified(_)) && feasible_beside(p, x, &late) {
             return second;
         }
     }
     first
+}
+
+/// A point confirmed in floats is judged again with the slopes that cancel
+/// there taken from 448-bit enclosures. The second look can only refuse it.
+fn certify_twice(p: &Problem, s: &Solve, x: &[f64], again: bool, started: Instant) -> CertVerdict {
+    let plain = certify_inner(p, s, x, true, again, false, started);
+    if matches!(plain, CertVerdict::Certified(_)) {
+        let exact = certify_inner(p, s, x, true, again, true, started);
+        if !matches!(exact, CertVerdict::Certified(_)) {
+            return exact;
+        }
+    }
+    plain
 }
 
 fn out_of_time(p: &Problem, started: Instant) -> bool {
@@ -831,6 +845,7 @@ fn certify_inner(
     x: &[f64],
     allow_kink_branches: bool,
     again: bool,
+    exact_slopes: bool,
     started: Instant,
 ) -> CertVerdict {
     let budget_reason: Cell<Option<&'static str>> = Cell::new(None);
@@ -907,6 +922,7 @@ fn certify_inner(
     let (phys_scale, row_scale, rhs_scale) =
         physical_scales(p, x, &constrained, &jac_pat, &jac, &row_peak, &fixed);
     let ctx = Ctx {
+        exact_slopes,
         p,
         sign: if s.maximize { -1. } else { 1. },
         x,
@@ -953,7 +969,7 @@ fn certify_inner(
             let mut unfinished: Option<&'static str> = None;
             let mut failed = false;
             for b in &branches {
-                match certify_inner(b, s, x, false, false, started) {
+                match certify_inner(b, s, x, false, false, exact_slopes, started) {
                     CertVerdict::Certified(_) => {}
                     CertVerdict::BudgetUnfinished(why) => {
                         unfinished.get_or_insert(why);
@@ -985,6 +1001,15 @@ fn certify_inner(
     ) {
         return CertVerdict::FeasibleNonoptimal(reason);
     }
+    let exact_grad_err = ctx.refine_lagrangian_grad(
+        &mut graph,
+        x,
+        &dual.lambda,
+        &dual,
+        &mut grad,
+        &denom,
+        &vec![false; n],
+    );
 
     // Binary64 roundoff of grad(x): 32 * eps * (sum_k |H_{jk} * x_k| + additive leaf slope cancellation).
     // Kept separate from the unaugmented dual denominator D_j.
@@ -1004,6 +1029,11 @@ fn certify_inner(
         }
     }
     grad_ulp.iter_mut().for_each(|u| *u *= 64. * f64::EPSILON);
+    for (u, err) in grad_ulp.iter_mut().zip(&exact_grad_err) {
+        if let Some(e) = *err {
+            *u = u.max(e);
+        }
+    }
 
     let mut unsettled = Vec::new();
     let mut inward_bound = vec![false; n];
@@ -1043,6 +1073,7 @@ fn certify_inner(
         &grad,
         &denom,
         &grad_ulp,
+        &exact_grad_err,
         &unsettled,
         &inward_bound,
         is_convex,
@@ -2452,28 +2483,129 @@ impl<'a> Ctx<'a> {
         None
     }
 
+    #[allow(clippy::too_many_arguments)]
+    fn refine_lagrangian_grad(
+        &self,
+        graph: &mut Program,
+        x: &[f64],
+        lambda: &[f64],
+        dual: &RecoveredDuals,
+        grad: &mut [f64],
+        denom: &[f64],
+        force_col: &[bool],
+    ) -> Vec<Option<f64>> {
+        use opengams_native::precise::Binary as B;
+        let (n, m) = (self.p.cols.len(), self.constrained.len());
+        let mut exact_err = vec![None; n];
+        let mut col_rows: Vec<Vec<(usize, f64)>> = vec![Vec::new(); n];
+        let mut col_has_nl = vec![false; n];
+        for (&[i, j], &g) in self.jac_pat.iter().zip(&self.jac) {
+            let (ci, j) = (i as usize, j as usize);
+            if lambda[ci] != 0. && !self.fixed[j] {
+                col_rows[j].push((ci, g));
+                if self.constrained[ci].1.affine.is_none() {
+                    col_has_nl[j] = true;
+                }
+            }
+        }
+        if !self.exact_slopes {
+            return exact_err;
+        }
+        let mut cols = Vec::new();
+        let mut wanted = vec![false; m];
+        for j in 0..n {
+            if self.fixed[j] || !col_has_nl[j] {
+                continue;
+            }
+            if force_col[j] || (denom[j] > 0. && grad[j].abs() <= 1024. * f64::EPSILON * denom[j]) {
+                cols.push(j);
+                for &(ci, _) in &col_rows[j] {
+                    if self.constrained[ci].1.affine.is_none() {
+                        wanted[ci] = true;
+                    }
+                }
+            }
+        }
+        if cols.is_empty() {
+            return exact_err;
+        }
+        let exact_rows = graph.point_row_slopes(x, &wanted);
+        for j in cols {
+            let eval_col = || -> Option<[f64; 2]> {
+                let mut total = Range::number(if j == 0 { self.sign } else { 0. })?;
+                if dual.z_up[j] != 0. {
+                    total = total.binary(B::Add, &Range::number(dual.z_up[j])?)?;
+                }
+                if dual.z_lo[j] != 0. {
+                    total = total.binary(B::Sub, &Range::number(dual.z_lo[j])?)?;
+                }
+                for &(ci, g_aff) in &col_rows[j] {
+                    let r = self.constrained[ci].1;
+                    let term = if let Some(aff) = &r.affine {
+                        let c = aff.terms.get(&j).copied().unwrap_or(g_aff);
+                        Range::number(c)?.scale(lambda[ci])?
+                    } else {
+                        let slopes = exact_rows[ci].as_ref()?;
+                        match slopes.get(&j) {
+                            Some(rng) => rng.scale(lambda[ci])?,
+                            None => continue,
+                        }
+                    };
+                    total = total.binary(B::Add, &term)?;
+                }
+                total.ends()
+            };
+            if let Some(ends) = eval_col() {
+                let (mid, err) = enclosure_mid_err(ends);
+                grad[j] = mid;
+                exact_err[j] = Some(err);
+            }
+        }
+        exact_err
+    }
+
     fn lagrangian_grad(
         &self,
         graph: &mut Program,
         x: &[f64],
         lambda: &[f64],
         dual: &RecoveredDuals,
-    ) -> Option<Vec<f64>> {
+    ) -> Option<(Vec<f64>, Vec<Option<f64>>)> {
         let mut jv = vec![0.; self.jac_pat.len()];
         if !graph.jacobian(x, &mut jv) || jv.iter().any(|v| !v.is_finite()) {
             return None;
         }
-        let mut g = vec![0.; x.len()];
-        g[0] = self.sign;
-        for (&[i, j], &v) in self.jac_pat.iter().zip(&jv) {
-            g[j as usize] += lambda[i as usize] * v;
-        }
-        for (j, gj) in g.iter_mut().enumerate() {
-            if !self.fixed[j] {
-                *gj += dual.z_up[j] - dual.z_lo[j];
+        let mut force_col = vec![false; x.len()];
+        let mut abs_jv = vec![0.; jv.len()];
+        if graph.jacobian_abs(x, &mut abs_jv) {
+            for (&[i, j], (&g, &ga)) in self.jac_pat.iter().zip(jv.iter().zip(&abs_jv)) {
+                let (ci, j) = (i as usize, j as usize);
+                if !self.fixed[j]
+                    && lambda[ci] != 0.
+                    && self.constrained[ci].1.affine.is_none()
+                    && (!ga.is_finite() || (ga > 0. && g.abs() <= 1024. * f64::EPSILON * ga))
+                {
+                    force_col[j] = true;
+                }
             }
         }
-        g.iter().all(|v| v.is_finite()).then_some(g)
+        let mut g = vec![0.; x.len()];
+        let mut denom = vec![0.; x.len()];
+        g[0] = self.sign;
+        denom[0] = self.sign.abs();
+        for (&[i, j], &v) in self.jac_pat.iter().zip(&jv) {
+            let t = lambda[i as usize] * v;
+            g[j as usize] += t;
+            denom[j as usize] += t.abs();
+        }
+        for j in 0..x.len() {
+            if !self.fixed[j] {
+                g[j] += dual.z_up[j] - dual.z_lo[j];
+                denom[j] += dual.z_up[j].abs() + dual.z_lo[j].abs();
+            }
+        }
+        let err = self.refine_lagrangian_grad(graph, x, lambda, dual, &mut g, &denom, &force_col);
+        g.iter().all(|v| v.is_finite()).then_some((g, err))
     }
 
     fn eval_lagrangian(
@@ -2504,6 +2636,7 @@ impl<'a> Ctx<'a> {
         grad: &[f64],
         denom: &[f64],
         grad_ulp: &[f64],
+        exact_grad_err: &[Option<f64>],
         unsettled: &[usize],
         inward_bound: &[bool],
         is_convex: bool,
@@ -2544,8 +2677,24 @@ impl<'a> Ctx<'a> {
                 }
             }
         }
+        let mut hess_cancelled = vec![false; t.free];
+        if self.exact_slopes && !graph.quadratic() && sums.contains(&0.) {
+            let mut abs_h = vec![0.; self.hess_pat.len()];
+            if graph.hessian_abs(self.x, &dual.lambda, &mut abs_h) {
+                for (v, &[i, j]) in abs_h.iter_mut().zip(&self.hess_pat) {
+                    if self.fixed[i as usize] || self.fixed[j as usize] {
+                        *v = 0.;
+                    }
+                }
+                let abs_sums = self.abs_hessian_sums(&t, &abs_h);
+                for (k, (&s, &asum)) in sums.iter().zip(&abs_sums).enumerate() {
+                    hess_cancelled[k] = s == 0. && asum > 0.;
+                }
+            }
+        }
         for (k, (&a, &b)) in sums.iter().zip(&other_sums).enumerate() {
-            t.linear[k] = !(has_underflow && nl_free[k]) && a == 0. && b == 0.;
+            t.linear[k] =
+                !(has_underflow && nl_free[k]) && !hess_cancelled[k] && a == 0. && b == 0.;
             t.weak[k] = !t.linear[k] && a <= 4. * floor;
         }
         let mut h_diag = vec![0.0f64; n];
@@ -2746,6 +2895,7 @@ impl<'a> Ctx<'a> {
                     grad,
                     denom,
                     grad_ulp,
+                    exact_grad_err,
                     unsettled,
                     inward_bound,
                     is_convex,
@@ -2803,7 +2953,17 @@ impl<'a> Ctx<'a> {
             if !inward_bound.contains(&true)
                 && t.free <= DENSE_LIMIT
                 && self.constrained.len() <= DENSE_LIMIT
-                && self.dense_reduced_check(graph, dual, grad, denom, grad_ulp, &t, &h, curv_scale)
+                && self.dense_reduced_check(
+                    graph,
+                    dual,
+                    grad,
+                    denom,
+                    grad_ulp,
+                    &hess_cancelled,
+                    &t,
+                    &h,
+                    curv_scale,
+                )
             {
                 return Ok(None);
             }
@@ -2860,7 +3020,17 @@ impl<'a> Ctx<'a> {
         if !inward_bound.contains(&true)
             && t.free <= DENSE_LIMIT
             && self.constrained.len() <= DENSE_LIMIT
-            && self.dense_reduced_check(graph, dual, grad, denom, grad_ulp, &t, &h, curv_scale)
+            && self.dense_reduced_check(
+                graph,
+                dual,
+                grad,
+                denom,
+                grad_ulp,
+                &hess_cancelled,
+                &t,
+                &h,
+                curv_scale,
+            )
         {
             return Ok(None);
         }
@@ -2891,6 +3061,7 @@ impl<'a> Ctx<'a> {
         grad: &[f64],
         denom: &[f64],
         grad_ulp: &[f64],
+        exact_grad_err: &[Option<f64>],
         unsettled: &[usize],
         inward_bound: &[bool],
         is_convex: bool,
@@ -2940,11 +3111,52 @@ impl<'a> Ctx<'a> {
                 self.factor_tangent(t, h_copos.unwrap_or(h), &unshifted_lin, false, late)
             });
         let solver = step_fac.as_ref().unwrap_or(factors);
+        let mut grad = Cow::Borrowed(grad);
+        let mut exact_grad_err = Cow::Borrowed(exact_grad_err);
+        let mut base_lam = Cow::Borrowed(dual.lambda.as_slice());
         let mut step = solver.solve(slope.iter().map(|g| -g).collect());
         if step.iter().any(|v| !v.is_finite()) {
             return Err(RejectReason::NewtonStepOrAsymptote(
                 "non-finite Newton step in tangent space".into(),
             ));
+        }
+        // When cross-row slope cancellation was refined in 448-bit enclosures, a 1-ULP
+        // error in the initial multiplier fit can swamp the tiny true tangent gradient.
+        // One multiplier update removes it and exposes the true tangent Newton step.
+        if step_fac.is_some() && exact_grad_err.iter().any(Option::is_some) {
+            let mut lam_ref = dual.lambda.clone();
+            let mut changed = false;
+            for (ci, pos) in t.rows.iter().enumerate() {
+                if let Some(r) = *pos {
+                    let dl = step[r] * t.curv_unit / t.norms[ci];
+                    if dl != 0. && dl.is_finite() {
+                        lam_ref[ci] += dl;
+                        changed = true;
+                    }
+                }
+            }
+            let valid_lam = changed
+                && self.constrained.iter().zip(&lam_ref).all(|(&(_, r), &l)| {
+                    l.is_finite() && !(r.sense == "l" && l < 0.) && !(r.sense == "g" && l > 0.)
+                });
+            if valid_lam
+                && let Some((g_ref, err_ref)) = self.lagrangian_grad(graph, self.x, &lam_ref, dual)
+            {
+                let mut slope_ref = vec![0.; t.diagonal.len()];
+                for (j, pos) in t.columns.iter().enumerate() {
+                    if let Some(k) = *pos {
+                        slope_ref[k] = (g_ref[j] * t.scale[j]) / t.curv_unit;
+                    }
+                }
+                let step_ref = solver.solve(slope_ref.iter().map(|g| -g).collect());
+                if step_ref.iter().all(|v| v.is_finite()) {
+                    slope = slope_ref;
+                    step = step_ref;
+                    base_lam = Cow::Owned(lam_ref);
+                    grad = Cow::Owned(g_ref);
+                    exact_grad_err = Cow::Owned(err_ref);
+                }
+            }
         }
         let z_ulp = 64. * f64::EPSILON * self.x[0].abs();
         let dec_tol = (TOL * curv_scale).max(z_ulp);
@@ -3166,19 +3378,21 @@ impl<'a> Ctx<'a> {
                     if unsettled.contains(&j) {
                         return true;
                     }
+                    let exact_nonzero = exact_grad_err[j]
+                        .is_some_and(|e| grad[j].abs() > e && grad[j].abs() > grad_ulp[j]);
                     // Also require sign reversal for material steps when cancellation
-                    // (`grad_ulp[j]`) was the only reason `j` was excluded from `unsettled`.
+                    // (`grad_ulp[j]` or cross-row cancellation) excluded `j` from `unsettled`.
                     !graph.quadratic()
                         && !t.linear[k]
-                        && grad[j].abs() > DUAL_REL_TOL * denom[j]
+                        && (grad[j].abs() > DUAL_REL_TOL * denom[j] || exact_nonzero)
                         && dx[j].abs()
                             > 1e-12 * self.x[j].abs().max(self.row_scale[j]).max(t.scale[j])
                         && dx[j].abs() > 64. * f64::EPSILON * self.x[j].abs()
                 })
                 .collect();
             if !open_unsettled.is_empty() {
-                let mut lam4 = dual.lambda.clone();
-                let mut lam1 = dual.lambda.clone();
+                let mut lam4 = base_lam.to_vec();
+                let mut lam1 = base_lam.to_vec();
                 for (ci, pos) in t.rows.iter().enumerate() {
                     if let Some(r) = *pos {
                         let dl = step[r] * t.curv_unit / t.norms[ci];
@@ -3202,7 +3416,7 @@ impl<'a> Ctx<'a> {
                 } else {
                     Cow::Borrowed(&y4)
                 };
-                let Some(g4) = self.lagrangian_grad(graph, &y4_eval, &lam4, dual) else {
+                let Some((g4, g4_err)) = self.lagrangian_grad(graph, &y4_eval, &lam4, dual) else {
                     return Err(RejectReason::NewtonStepOrAsymptote(
                         "gradient undefined at 4x Newton step".into(),
                     ));
@@ -3238,10 +3452,20 @@ impl<'a> Ctx<'a> {
                                     i2 == i && (clamped[c2 as usize] || convex_box[c2 as usize])
                                 })
                         }));
-                    let tol_j = 16. * f64::EPSILON * denom[j] * dj.abs();
-                    let still_neg_4 = g4[j] * dj < -tol_j;
-                    let still_neg_1 = g1.as_ref().is_none_or(|g| g[j] * dj < -tol_j);
-                    if !coupled_to_clamped && still_neg_4 && still_neg_1 {
+                    let tol_4 =
+                        g4_err[j].map_or(16. * f64::EPSILON * denom[j], |e| 4. * e) * dj.abs();
+                    let still_neg_4 = g4[j] * dj < -tol_4;
+                    let still_neg_1 = g1.as_ref().is_none_or(|(g, g1_err)| {
+                        let tol_1 =
+                            g1_err[j].map_or(16. * f64::EPSILON * denom[j], |e| 4. * e) * dj.abs();
+                        g[j] * dj < -tol_1
+                    });
+                    // In the exact second look, a step within rounding of
+                    // the point is no evidence.
+                    let noise = self.exact_slopes
+                        && dj.abs()
+                            <= 1e-12 * self.x[j].abs().max(self.row_scale[j]).max(t.scale[j]);
+                    if !noise && !coupled_to_clamped && still_neg_4 && still_neg_1 {
                         return Err(RejectReason::NewtonStepOrAsymptote(format!(
                             "gradient on {} does not reverse sign along 4x Newton step (asymptote or non-minimizer)",
                             self.p.cols[j].name
@@ -3370,6 +3594,7 @@ impl<'a> Ctx<'a> {
         grad: &[f64],
         denom: &[f64],
         grad_ulp: &[f64],
+        hess_cancelled: &[bool],
         t: &TangentSpace,
         h: &[f64],
         curv_scale: f64,
@@ -3601,6 +3826,11 @@ impl<'a> Ctx<'a> {
                 let dv: f64 = v.iter().zip(denom).map(|(a, b)| a.abs() * b).sum();
                 let gv_ulp: f64 = v.iter().zip(grad_ulp).map(|(a, b)| a.abs() * b).sum();
                 if gv_n.abs() > DUAL_REL_TOL * dv && gv_n.abs() > gv_ulp {
+                    return false;
+                }
+                if !graph.quadratic()
+                    && (0..n).any(|j| v[j] != 0. && t.columns[j].is_some_and(|k| hess_cancelled[k]))
+                {
                     return false;
                 }
                 flat_modes.push((v, gv_n));
@@ -4042,6 +4272,12 @@ impl<'a> Ctx<'a> {
                 .collect(),
         )
     }
+}
+
+fn enclosure_mid_err([lo, hi]: [f64; 2]) -> (f64, f64) {
+    let mid = if lo == hi { lo } else { 0.5 * lo + 0.5 * hi };
+    let err = (hi - mid).max(mid - lo).max(0.);
+    (mid, err)
 }
 
 fn bound_weight(price: f64, slack: f64, max_w: f64) -> f64 {
@@ -4879,7 +5115,7 @@ mod tests {
                         _ => cost * side * (top - gap),
                     })
                     .collect();
-                let main = certify_inner(&p, &s, &x, true, false, Instant::now());
+                let main = certify_inner(&p, &s, &x, true, false, false, Instant::now());
                 let case = format!("{top:e} {gap:e} {need:e} {side} {cost} {maximize}");
                 assert!(!matches!(main, CertVerdict::Certified(_)), "{case}");
                 assert_eq!(feasible_beside(&p, &x, &|_| false), right, "{case}");
@@ -5144,6 +5380,149 @@ mod tests {
             assert!(
                 matches!(found, CertVerdict::FeasibleNonoptimal(_)),
                 "{rows}: {found:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn cancelling_slopes_reject_asymptotes_and_keep_real_minima() {
+        if !available() {
+            return;
+        }
+        let at = |p: &Problem, name: &str| p.cols.iter().position(|c| c.name == name).unwrap();
+
+        // Issue #222: squares cancel in both gradient and Hessian for offsets >= 36.75.
+        let (p, s) = generated(
+            "variables z, x; equations o;
+             o.. z =e= sqr(x - 1e8) + exp(-(x - 1e8)) - sqr(x - 1e8);",
+        );
+        for &off in &[36.0_f64, 36.75, 37.0, 38.0, 39.0, 40.0, 50.0, 100.0] {
+            for &z in &[(-off).exp(), 0.0] {
+                let mut v = vec![0.; p.cols.len()];
+                (v[at(&p, "z")], v[at(&p, "x")]) = (z, 1e8 + off);
+                assert!(
+                    matches!(certify(&p, &s, &v), CertVerdict::FeasibleNonoptimal(_)),
+                    "issue #222 at 1e8+{off} z={z:e}"
+                );
+            }
+        }
+
+        // Related cancelling asymptotes: maximize, negative side, 1/x, cube, sin,
+        // coupled quadratic, and cancellation through a linear row.
+        for (src, maximize, vals) in [
+            (
+                "variables z, x; equations o;
+                 o.. z =e= sqr(x - 1e8) - exp(-(x - 1e8)) - sqr(x - 1e8);",
+                true,
+                vec![("x", 1e8 + 38.0), ("z", -(-38.0_f64).exp())],
+            ),
+            (
+                "variables z, x; equations o;
+                 o.. z =e= sqr(x + 1e8) + exp(x + 1e8) - sqr(x + 1e8);",
+                false,
+                vec![("x", -1e8 - 38.0), ("z", (-38.0_f64).exp())],
+            ),
+            (
+                "variables z, x; x.lo = 1; equations o;
+                 o.. z =e= sqr(x) + 1/x - sqr(x);",
+                false,
+                vec![("x", 1e9), ("z", 1e-9)],
+            ),
+            (
+                "variables z, x; equations o;
+                 o.. z =e= power(x - 1e8, 3) + exp(-(x - 1e8)) - power(x - 1e8, 3);",
+                false,
+                vec![("x", 1e8 + 38.0), ("z", (-38.0_f64).exp())],
+            ),
+            (
+                "variables z, x; equations o;
+                 o.. z =e= 1e4*sin(x - 1e8) + exp(-(x - 1e8)) - 1e4*sin(x - 1e8);",
+                false,
+                vec![("x", 1e8 + 38.0), ("z", (-38.0_f64).exp())],
+            ),
+            (
+                "variables z, x, y; equations o;
+                 o.. z =e= sqr(y - 1) + sqr(x - 1e8) + exp(-(x - 1e8)) - sqr(x - 1e8);",
+                false,
+                vec![("x", 1e8 + 100.0), ("y", 1.0), ("z", (-100.0_f64).exp())],
+            ),
+            (
+                "variables z, x, w; equations o, c;
+                 c.. w =e= x - 1e8; o.. z =e= w + exp(-(x - 1e8)) - (x - 1e8);",
+                false,
+                vec![("x", 1e8 + 38.0), ("w", 38.0), ("z", (-38.0_f64).exp())],
+            ),
+            (
+                "variables z, x, w; equations o, c;
+                 c.. w =e= x + 1e8; o.. z =e= w + exp(x + 1e8) - (x + 1e8);",
+                false,
+                vec![("x", -1e8 - 38.0), ("w", -38.0), ("z", (-38.0_f64).exp())],
+            ),
+            (
+                "variables z, x, w; equations o, c;
+                 c.. w =e= x - 1e8; o.. z =e= w - exp(-(x - 1e8)) - (x - 1e8);",
+                true,
+                vec![("x", 1e8 + 38.0), ("w", 38.0), ("z", -(-38.0_f64).exp())],
+            ),
+            (
+                "variables z, x, w; x.lo = 1; equations o, c;
+                 c.. w =e= x; o.. z =e= w + 1/x - x;",
+                false,
+                vec![("x", 1e9), ("w", 1e9), ("z", 1e-9)],
+            ),
+            (
+                "variables z, x, w; x.lo = 1; equations o, c;
+                 c.. w =e= sqr(x); o.. z =e= w + 1/x - sqr(x);",
+                false,
+                vec![("x", 1e9), ("w", 1e18), ("z", 1e-9)],
+            ),
+        ] {
+            let (p, mut s) = generated(src);
+            s.maximize = maximize;
+            let mut v = vec![0.; p.cols.len()];
+            for (name, val) in vals {
+                v[at(&p, name)] = val;
+            }
+            assert!(
+                matches!(certify(&p, &s, &v), CertVerdict::FeasibleNonoptimal(_)),
+                "asymptote should be refused: {src}"
+            );
+        }
+
+        // Real minima where large terms cancel must remain Certified.
+        for (src, vals) in [
+            (
+                "variables z, x; equations o; o.. z =e= sqr(x - 1e8);",
+                vec![("x", 1e8), ("z", 0.0)],
+            ),
+            (
+                "variables z, x; equations o; o.. z =e= sqr(x) - 2e8*x + 1e16;",
+                vec![("x", 1e8), ("z", 0.0)],
+            ),
+            (
+                "variables z, x; equations o; o.. z =e= sqr(x - 1e8) + sqr(x) - sqr(x);",
+                vec![("x", 1e8), ("z", 0.0)],
+            ),
+            (
+                "variables z, x, y; equations o, c;
+                 o.. z =e= sqr(x - 1e8) + sqr(y - 1e8); c.. x + 2*y =e= 3e8 + 1;",
+                vec![("x", 1e8 + 0.2), ("y", 1e8 + 0.4), ("z", 0.2)],
+            ),
+            (
+                "variables z, x, w; equations o, c;
+                 c.. w =e= x - 1e8;
+                 o.. z =e= w - (x - 1e8) + exp(x - 1e8) - (x - 1e8);",
+                vec![("x", 1e8), ("w", 0.0), ("z", 1.0)],
+            ),
+        ] {
+            let (p, s) = generated(src);
+            let mut v = vec![0.; p.cols.len()];
+            for (name, val) in vals {
+                v[at(&p, name)] = val;
+            }
+            assert!(
+                matches!(certify(&p, &s, &v), CertVerdict::Certified(_)),
+                "real minimum must stay certified: {src}"
             );
         }
     }
