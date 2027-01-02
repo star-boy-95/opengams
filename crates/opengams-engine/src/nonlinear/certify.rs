@@ -91,8 +91,6 @@ const LSQ_REG: f64 = 1e-14;
 const DUAL_REL_TOL: f64 = 1e-4;
 const STEP_REL_TOL: f64 = 1e-3;
 const COMP_REL_TOL: f64 = 1e-4;
-/// Part of the terms of a slope that a price has to exceed in the second look.
-const PRICE_REL_TOL: f64 = 1e-6;
 const FACTOR_WORK_LIMIT: usize = 60_000_000;
 /// Entries all pivots of `signed_multipliers` together may pass.
 const SIGN_PIVOT_WORK: usize = 20_000_000;
@@ -433,67 +431,131 @@ fn check_range_limits(
     }
 }
 
+/// The exact values of a row at the sum `y + d`, which needs more digits than a float.
+fn range_at(p: &Problem, r: &Row, y: &[f64], d: &[f64]) -> Option<[f64; 2]> {
+    let mut steps = Vec::with_capacity(r.expression.len());
+    for &step in &r.expression {
+        match step {
+            Step::Column(j) if d[j] != 0. => {
+                steps.extend([step, Step::Number(d[j]), Step::Binary(Op::Add)]);
+            }
+            Step::Absent(_) if !p.omitted.is_empty() => return None,
+            _ => steps.push(step),
+        }
+    }
+    enclosure::original(&steps, y)
+}
+
+/// For each free column that only one row has, the number of that row among those that
+/// bind. Such a column follows its row: it is the objective, or a value to report.
+fn only_rows(p: &Problem) -> Vec<Option<usize>> {
+    let (mut only, mut seen) = (vec![None; p.cols.len()], vec![false; p.cols.len()]);
+    for (ci, r) in p.rows.iter().filter(|r| r.sense != "n").enumerate() {
+        for &step in &r.expression {
+            if let Step::Column(j) = step
+                && only[j] != Some(ci)
+            {
+                only[j] = (!seen[j]).then_some(ci);
+                seen[j] = true;
+            }
+        }
+    }
+    for (row, v) in only.iter_mut().zip(&p.cols) {
+        if v.lo != f64::NEG_INFINITY || v.up != f64::INFINITY {
+            *row = None;
+        }
+    }
+    only
+}
+
 /// Whether a point that holds all rows lies beside `x`: one move of at most 1e-6 and
 /// 1e-9 of the level in every column, the objective and reported values included.
 ///
 /// A row that misses by 1e-12 of a sum of squares of 1e6 shows nothing by itself. The
 /// solver may have stopped there, or the rows contradict each other by that much
 /// (`0.001*(u - v - x) <= 0` and `u - v - x >= 2e-6` at 1e8). Only a point that holds
-/// them all together tells the two apart. Newton steps lead there. The last step is
-/// smaller than the spacing of the numbers, so its effect is added to the exact
-/// values of the rows at the point before it. What is left then is rounding of the
-/// second order. A contradiction does not get below rounding of the first. Bounds and
-/// the size of the move hold for the point with that last step too, which a level of
-/// 1e12 cannot show: its spacing is 1e-4.
+/// them all together tells the two apart. Newton steps lead there, and the point they
+/// reach is checked for itself, however it was found. It is a sum of two floats, as the
+/// spacing of the floats is 1e-4 at 1e12: too wide for the rows, and for the bounds.
+/// A free column that only one row has, like the objective, follows that row by up to
+/// 1e-6 from any level. Any row may miss by as much.
 fn feasible_beside(p: &Problem, x: &[f64], late: &impl Fn(usize) -> bool) -> bool {
     let n = x.len();
-    let cap = |j: usize| TOL.min(1e-9 * x[j].abs());
-    let fixed = |j: usize| p.cols[j].lo == p.cols[j].up;
+    let rows: Vec<&Row> = p.rows.iter().filter(|r| r.sense != "n").collect();
+    let only = only_rows(p);
+    let cap = |j: usize| {
+        if only[j].is_some() {
+            TOL
+        } else {
+            TOL.min(1e-9 * x[j].abs())
+        }
+    };
     // What a column may move, and then no more once a bound holds it.
-    let mut room: Vec<f64> = (0..n).map(|j| if fixed(j) { 0. } else { cap(j) }).collect();
-    let mut y = x.to_vec();
+    let mut room: Vec<f64> = (0..n)
+        .map(|j| {
+            if p.cols[j].lo == p.cols[j].up {
+                0.
+            } else {
+                cap(j)
+            }
+        })
+        .collect();
+    // The point is y + d, always within the bounds.
+    let (mut y, mut d) = (x.to_vec(), vec![0.; n]);
     for (yj, v) in y.iter_mut().zip(&p.cols) {
         *yj = yj.clamp(v.lo, v.up);
     }
-    // `y - x` is exact, as the two are close.
-    let moved_far =
-        |y: &[f64], step: &[f64]| (0..n).any(|j| ((y[j] - x[j]) + step[j]).abs() > cap(j));
-    let none = vec![0.; n];
-    let rows: Vec<&Row> = p.rows.iter().filter(|r| r.sense != "n").collect();
     // Rows the step has to close. An inequality joins once it is broken.
     let mut closing: Vec<bool> = rows.iter().map(|r| r.sense == "e").collect();
+    let (mut least, mut patience) = (f64::INFINITY, 2);
     for _ in 0..24 {
-        if late(0) || moved_far(&y, &none) {
+        // `y - x` is exact, as the two are close.
+        if late(0) || (0..n).any(|j| ((y[j] - x[j]) + d[j]).abs() > cap(j)) {
             return false;
         }
         let mut at = Vec::with_capacity(rows.len());
-        for r in &rows {
+        let (mut most, mut joined) = (0.0f64, false);
+        for (r, closing) in rows.iter().zip(&mut closing) {
             let (Some([lo, hi]), Some(slopes)) =
-                (written_range(p, r, &y), r.with_all_slopes(&y, |_| {}))
+                (range_at(p, r, &y, &d), r.with_all_slopes(&y, |_| {}))
             else {
                 return false;
             };
-            let value = lo + 0.5 * (hi - lo);
             let peak = slopes
                 .gradient
                 .iter()
                 .fold(r.rhs.abs(), |a, (&j, &g)| a.max((g * y[j]).abs()));
-            if !value.is_finite() || !peak.is_finite() {
+            let over = match r.sense {
+                "l" => hi,
+                "g" => -lo,
+                _ => hi.max(-lo),
+            };
+            if !over.is_finite() || !peak.is_finite() {
                 return false;
             }
-            at.push((value, peak, slopes.gradient));
+            // Far below the spacing of the floats, and below what any row may miss.
+            let enough = (1e-4 * f64::EPSILON * peak).min(1e-3 * TOL);
+            if over > enough {
+                most = most.max(over / enough);
+                joined |= !*closing;
+                *closing = true;
+            }
+            at.push((lo + 0.5 * (hi - lo), slopes.gradient));
         }
-        let over = |ci: usize, value: f64| match rows[ci].sense {
-            "l" => value,
-            "g" => -value,
-            _ => value.abs(),
-        };
-        for (ci, c) in closing.iter_mut().enumerate() {
-            *c |= over(ci, at[ci].0) > 0.;
+        if most == 0. {
+            return true;
+        }
+        // Rows that contradict each other keep a miss that no step makes smaller.
+        if joined || most < 0.5 * least {
+            (least, patience) = (most, 2);
+        } else if patience > 0 {
+            patience -= 1;
+        } else {
+            return false;
         }
         let mut entries: Vec<(usize, usize, f64)> = (0..n).map(|j| (j, j, 1.)).collect();
         let mut target = vec![0.; n];
-        for (value, _, gradient) in closing
+        for (value, gradient) in closing
             .iter()
             .zip(&at)
             .filter_map(|(&c, row)| c.then_some(row))
@@ -533,62 +595,32 @@ fn feasible_beside(p: &Problem, x: &[f64], late: &impl Fn(usize) -> bool) -> boo
         }
         let mut blocked = false;
         for j in 0..n {
-            let d = step[j] * room[j];
-            if !d.is_finite() {
+            step[j] *= room[j];
+            if !step[j].is_finite() {
                 return false;
             }
-            step[j] = d;
             let v = &p.cols[j];
-            if room[j] != 0. && (y[j] == v.lo && d < 0. || y[j] == v.up && d > 0.) {
+            if d[j] == 0. && (y[j] == v.lo && step[j] < 0. || y[j] == v.up && step[j] > 0.) {
                 // Held by its bound: the others have to do it.
                 room[j] = 0.;
                 blocked = true;
             }
         }
         if blocked {
+            (least, patience) = (f64::INFINITY, 2);
             continue;
         }
-        let last = (0..n).all(|j| step[j].abs() <= 4. * f64::EPSILON * y[j].abs());
-        if last {
-            // A column this step would take over its bound stops there, held like the
-            // others. Near a bound the distance to it is exact.
-            let mut crossed = false;
-            for (j, yj) in y.iter_mut().enumerate() {
-                let v = &p.cols[j];
-                let stop = if step[j] > v.up - *yj {
-                    v.up
-                } else if step[j] < v.lo - *yj {
-                    v.lo
-                } else {
-                    continue;
-                };
-                (*yj, room[j], crossed) = (stop, 0., true);
-            }
-            if crossed {
-                continue;
-            }
-            if moved_far(&y, &step) {
-                return false;
-            }
-            let mut all = true;
-            for (ci, (value, peak, gradient)) in at.iter().enumerate() {
-                let after = value + sum(gradient.iter().map(|(&j, &g)| g * step[j]));
-                if over(ci, after) > 1e-4 * f64::EPSILON * peak {
-                    if closing[ci] {
-                        return false;
-                    }
-                    closing[ci] = true;
-                    all = false;
-                }
-            }
-            if all {
-                return true;
-            }
-            continue;
-        }
-        for (j, yj) in y.iter_mut().enumerate() {
-            let v = &p.cols[j];
-            *yj = (*yj + step[j]).clamp(v.lo, v.up);
+        for (j, v) in p.cols.iter().enumerate() {
+            let by = d[j] + step[j];
+            // Near a bound the distance to it is exact.
+            (y[j], d[j]) = if by > v.up - y[j] {
+                (v.up, 0.)
+            } else if by < v.lo - y[j] {
+                (v.lo, 0.)
+            } else {
+                let near = y[j] + by;
+                (near, (y[j] - near) + by)
+            };
         }
     }
     false
@@ -764,13 +796,13 @@ struct TangentSpace {
 
 /// Independent NLP local-optimality certification from `(p, s, x)` alone.
 ///
-/// A point refused here gets a second look for two things the first one misses:
-/// multipliers the search let go of too early, and a row that misses by more than
-/// float rounding although a feasible point lies beside. Whatever it confirms was a
-/// refusal before, so it has to rest on proof where the first look accepts a
-/// tolerance: a feasible point beside `x`, and a convex problem or strictly rising
-/// curvature in every direction that no price above rounding blocks. Out of time, the
-/// refusal stays.
+/// A convex problem refused here gets a second look for two things the first one
+/// misses: multipliers the search let go of too early, and a row that misses by more
+/// than float rounding although a feasible point lies beside. A feasible point with
+/// prices of the right sign is a global optimum there. Whatever the second look confirms
+/// was a refusal before, so it asks for a proof where the first look accepts a
+/// tolerance, both for the feasible point and for the convexity. Any other problem, and
+/// one that runs out of time, keeps the verdict of the first look.
 pub(crate) fn certify(p: &Problem, s: &Solve, x: &[f64]) -> CertVerdict {
     let started = Instant::now();
     let late = |work: usize| work > FACTOR_WORK_LIMIT || out_of_time(p, started);
@@ -823,7 +855,14 @@ fn certify_inner(
     }
     let n = p.cols.len();
     let fixed: Vec<bool> = p.cols.iter().map(|v| v.lo == v.up).collect();
+    let not_convex = || {
+        let why = "no proof that the problem is convex";
+        CertVerdict::FeasibleNonoptimal(RejectReason::CurvatureOrDescent(why.into()))
+    };
     if n == 0 || fixed.iter().all(|&f| f) || constant_objective(p).is_some() {
+        if again && !proven_convex(p, &vec![0.; p.rows.len()], &late) {
+            return not_convex();
+        }
         return CertVerdict::Certified(Certified(()));
     }
 
@@ -884,7 +923,7 @@ fn certify_inner(
         again,
     };
 
-    let dual = match ctx.recover_multipliers(&late) {
+    let mut dual = match ctx.recover_multipliers(&late) {
         Ok(rec) => rec,
         Err(reason) => {
             if let Some(why) = budget_reason.get() {
@@ -893,7 +932,13 @@ fn certify_inner(
             return CertVerdict::FeasibleNonoptimal(reason);
         }
     };
-    let is_convex = is_proven_convex(p, &mut graph, x, &dual.lambda);
+    if again {
+        ctx.clear_idle_prices(&mut dual.lambda);
+        if !proven_convex(p, &dual.lambda, &late) {
+            return not_convex();
+        }
+    }
+    let is_convex = again || is_proven_convex(p, &mut graph, x, &dual.lambda);
     if let Some((kink_ci, msg)) = ctx.check_kinks(&dual.lambda, is_convex) {
         // If the kink sits strictly in the objective row at a tie point a(x) == b(x),
         // certify iff EVERY active smooth branch independently passes certification,
@@ -906,7 +951,7 @@ fn certify_inner(
             let mut unfinished: Option<&'static str> = None;
             let mut failed = false;
             for b in &branches {
-                match certify_inner(b, s, x, false, again, started) {
+                match certify_inner(b, s, x, false, false, started) {
                     CertVerdict::Certified(_) => {}
                     CertVerdict::BudgetUnfinished(why) => {
                         unfinished.get_or_insert(why);
@@ -984,7 +1029,7 @@ fn certify_inner(
     }
 
     let has_underflow = ctx.check_underflow(&dual.lambda);
-    if !has_underflow && ctx.equations_determine(&late) {
+    if !again && !has_underflow && ctx.equations_determine(&late) {
         return CertVerdict::Certified(Certified(()));
     }
     if let Some(why) = budget_reason.get() {
@@ -1133,6 +1178,41 @@ impl<'a> Ctx<'a> {
 
     fn is_obj_row(&self, ci: usize) -> bool {
         self.own_obj.is_some_and(|(o, _)| o == ci)
+    }
+
+    /// A free column needs two priced rows, or none: nothing else can balance a single
+    /// price. So that price is zero, and what the fit gives it is rounding, of any sign.
+    /// That holds for a value that is only reported, and for one whose limit is slack.
+    /// The later checks do without these prices. They take the slope of the objective
+    /// itself for granted, so its rows keep theirs.
+    fn clear_idle_prices(&self, lambda: &mut [f64]) {
+        let free = |j: usize| {
+            let v = &self.p.cols[j];
+            j != 0 && v.lo == f64::NEG_INFINITY && v.up == f64::INFINITY
+        };
+        let mut objective = vec![false; lambda.len()];
+        for &[i, j] in &self.jac_pat {
+            objective[i as usize] |= j == 0;
+        }
+        for _ in 0..32 {
+            let (mut count, mut row) = (vec![0; self.p.cols.len()], vec![0; self.p.cols.len()]);
+            for &[i, j] in &self.jac_pat {
+                if lambda[i as usize] != 0. {
+                    count[j as usize] += 1;
+                    row[j as usize] = i as usize;
+                }
+            }
+            let mut idle = false;
+            for j in (0..count.len()).filter(|&j| count[j] == 1 && free(j)) {
+                if !objective[row[j]] && lambda[row[j]] != 0. {
+                    lambda[row[j]] = 0.;
+                    idle = true;
+                }
+            }
+            if !idle {
+                break;
+            }
+        }
     }
 
     fn recover_multipliers(
@@ -2436,30 +2516,6 @@ impl<'a> Ctx<'a> {
             ));
         };
         let mut t = self.build_tangent(&h, dual);
-        // Away from convexity, prices that leave a slope on any column prove nothing.
-        // The first look passes one near zero, where a small move would settle it.
-        if self.again
-            && !is_convex
-            && !crate::proof::curvature::convex_objective(self.p, self.sign < 0., || late(0))
-            && !(unsettled.is_empty()
-                && self.p.cols.len() <= DENSE_LIMIT
-                && self.constrained.len() <= DENSE_LIMIT
-                && self.dense_reduced_check(
-                    graph,
-                    dual,
-                    grad,
-                    denom,
-                    grad_ulp,
-                    &t,
-                    &h,
-                    f64::INFINITY,
-                    true,
-                ))
-        {
-            return Err(RejectReason::CurvatureOrDescent(
-                "no proof of convexity or of strictly rising curvature".into(),
-            ));
-        }
         if t.free == 0 {
             return if unsettled.is_empty() {
                 Ok(None)
@@ -2745,9 +2801,7 @@ impl<'a> Ctx<'a> {
             if !inward_bound.contains(&true)
                 && t.free <= DENSE_LIMIT
                 && self.constrained.len() <= DENSE_LIMIT
-                && self.dense_reduced_check(
-                    graph, dual, grad, denom, grad_ulp, &t, &h, curv_scale, false,
-                )
+                && self.dense_reduced_check(graph, dual, grad, denom, grad_ulp, &t, &h, curv_scale)
             {
                 return Ok(None);
             }
@@ -2804,9 +2858,7 @@ impl<'a> Ctx<'a> {
         if !inward_bound.contains(&true)
             && t.free <= DENSE_LIMIT
             && self.constrained.len() <= DENSE_LIMIT
-            && self.dense_reduced_check(
-                graph, dual, grad, denom, grad_ulp, &t, &h, curv_scale, false,
-            )
+            && self.dense_reduced_check(graph, dual, grad, denom, grad_ulp, &t, &h, curv_scale)
         {
             return Ok(None);
         }
@@ -3319,68 +3371,14 @@ impl<'a> Ctx<'a> {
         t: &TangentSpace,
         h: &[f64],
         curv_scale: f64,
-        // No direction may be level, and no price from rounding may block one.
-        strict: bool,
     ) -> bool {
         if !opengams_native::dense::available() {
             return false;
         }
         let n = self.p.cols.len();
-        // A column at zero that no row measures takes its scale from the curvature. At
-        // 1e-24 a basis vector shared with another column would hide its curvature.
-        let phys: Vec<f64> = (0..n)
-            .map(|j| {
-                let s = self.x[j].abs().max(self.row_scale[j]);
-                if s >= 1e-24 || !strict {
-                    s.max(1e-24)
-                } else {
-                    t.scale[j].max(1e-24)
-                }
-            })
+        let unpinned: Vec<usize> = (0..n)
+            .filter(|&j| !self.is_elim(j) && dual.z_lo[j] == 0. && dual.z_up[j] == 0.)
             .collect();
-        // If `strict`, only a price well above the error of the slopes holds a column or
-        // row in place. Where terms of 16 cancel, a level off by 1e-9 leaves 1e-8 for a
-        // zero price, and that would hide a level direction with falling curvature. So
-        // the measure of a price is the terms before they cancel. The fit knows a
-        // multiplier to a part of the largest value in its row, and so the price of a
-        // column to that part times the slope of the column there. The level of the
-        // column itself says nothing: many held columns stand at zero.
-        let mut beside = denom.to_vec();
-        for (b, u) in beside.iter_mut().zip(grad_ulp) {
-            *b += u / (64. * f64::EPSILON);
-        }
-        for (&[i, j], &v) in self.hess_pat.iter().zip(h) {
-            let (a, b) = (i as usize, j as usize);
-            beside[a] += v.abs() * phys[b];
-            beside[b] += v.abs() * phys[a];
-        }
-        let mut largest = vec![0.0f64; self.constrained.len()];
-        let mut reach = vec![0.0f64; self.constrained.len()];
-        for (&[i, j], &g) in self.jac_pat.iter().zip(&self.jac) {
-            let (ci, j) = (i as usize, j as usize);
-            if g != 0. && !self.is_elim(j) && !self.is_obj_row(ci) {
-                largest[ci] = largest[ci].max(beside[j] * phys[j]);
-                reach[ci] = reach[ci].max(g.abs() * phys[j]);
-            }
-        }
-        let priced = |ci: usize| {
-            if strict {
-                dual.lambda[ci].abs() * reach[ci] > PRICE_REL_TOL * largest[ci]
-            } else {
-                dual.lambda[ci] != 0.
-            }
-        };
-        for (&[i, j], &g) in self.jac_pat.iter().zip(&self.jac) {
-            let (ci, j) = (i as usize, j as usize);
-            if g != 0. && reach[ci] > 0. {
-                beside[j] = beside[j].max(g.abs() * (largest[ci] / reach[ci]));
-            }
-        }
-        let held = |j: usize| {
-            let z = dual.z_lo[j].max(dual.z_up[j]);
-            z > 0. && (!strict || z > PRICE_REL_TOL * beside[j])
-        };
-        let unpinned: Vec<usize> = (0..n).filter(|&j| !self.is_elim(j) && !held(j)).collect();
         let nu = unpinned.len();
         if nu == 0 {
             return true;
@@ -3389,10 +3387,13 @@ impl<'a> Ctx<'a> {
         for (k, &j) in unpinned.iter().enumerate() {
             upos[j] = Some(k);
         }
+        let phys: Vec<f64> = (0..n)
+            .map(|j| self.x[j].abs().max(self.row_scale[j]).max(1e-24))
+            .collect();
         let act_rows: Vec<usize> = (0..self.constrained.len())
             .filter(|&ci| {
                 !self.is_obj_row(ci)
-                    && (self.constrained[ci].1.sense == "e" || priced(ci))
+                    && (self.constrained[ci].1.sense == "e" || dual.lambda[ci] != 0.)
                     && t.norms[ci] > 0.
             })
             .collect();
@@ -3583,8 +3584,6 @@ impl<'a> Ctx<'a> {
                     dx[j] += step * v[j];
                 }
                 pos_modes.push(v);
-            } else if strict {
-                return false;
             } else {
                 let rel_max = unpinned
                     .iter()
@@ -4113,6 +4112,28 @@ fn is_proven_convex(p: &Problem, graph: &mut Program, x: &[f64], lambda: &[f64])
         regularization: 0.,
     };
     shape::convex(p, &dummy)
+}
+
+/// Whether the problem is convex in every row that takes part, proven by rules on the
+/// expression or by an exact sum of squares. Then the prices bound the objective
+/// everywhere, whatever their size, and no price has to hold a direction that falls.
+///
+/// An inequality has to bend its own way. An equation has to bend the way of its price:
+/// it defines the objective, or a value that only matters in one direction. One without
+/// a price defines a value that is only reported. It is left out of the bound.
+fn proven_convex(p: &Problem, prices: &[f64], late: &impl Fn(usize) -> bool) -> bool {
+    let rows = p.rows.iter().filter(|r| r.sense != "n");
+    rows.zip(prices).all(|(r, &price)| {
+        let up = match r.sense {
+            _ if r.affine.is_some() => return true,
+            "l" => true,
+            "g" => false,
+            "e" if price == 0. => return true,
+            "e" => price > 0.,
+            _ => return false,
+        };
+        shape::bends(p, r, up) || crate::proof::curvature::bends(p, r, up, || late(0))
+    })
 }
 
 /// Structurally prove `lam * (r(x) - coef * z) >= 0` as a sum of squares so `z == 0` is global.
@@ -4851,6 +4872,116 @@ mod tests {
     }
 
     #[test]
+    fn a_feasible_point_counts_with_the_curvature_of_its_rows() {
+        if !available() {
+            return;
+        }
+        // No solution if the square has to be negative, by 2e-6. At one spacing below its
+        // zero the slope promises twice what it holds, and the square takes back a part.
+        let at = |name: &str| match name {
+            "w" => 2_f64.powi(29) - 2_f64.powi(-22),
+            "r" | "v" => 2_f64.powi(33),
+            _ => 0.,
+        };
+        for (room, right) in [("-2**(-19)", false), ("2**(-19)", true)] {
+            for cost in ["0*w", "1e-20*w"] {
+                let (p, s) = generated(&format!(
+                    "variables w, r, v, z; equations o, a, b; w.l = 1; r.l = 1; v.l = 1;
+                     o.. z =e= {cost}; a.. r - v =g= 16777216*sqr(w - 536870912);
+                     b.. r - v =l= {room};"
+                ));
+                let x: Vec<f64> = p.cols.iter().map(|c| at(&c.name)).collect();
+                assert_eq!(feasible_beside(&p, &x, &|_| false), right, "{room} {cost}");
+                if !right {
+                    assert!(
+                        matches!(certify(&p, &s, &x), CertVerdict::Infeasible(_)),
+                        "{room} {cost}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn the_second_look_confirms_convex_problems_only() {
+        if !available() {
+            return;
+        }
+        // The price of r0 is zero but for rounding. Along r1 the cost falls on both
+        // sides of a = 40 if it is concave.
+        for (cost, maximize, right) in [
+            ("80*a - sqr(a)", false, false),
+            ("80*a - sqr(a)", true, true),
+            ("sqr(a) - 80*a", false, true),
+            ("sqr(a) - 80*a", true, false),
+        ] {
+            let (p, mut s) = generated(&format!(
+                "variables a, b, z; a.lo = 12; a.up = 72; equations o, r0, r1;
+                 o.. z =e= {cost}; r0.. b =l= 1.25; r1.. 1000*a + 32000*b =e= 80000;"
+            ));
+            s.maximize = maximize;
+            let x: Vec<f64> = p
+                .cols
+                .iter()
+                .map(|c| match c.name.as_str() {
+                    "a" => 40. - 1e-8,
+                    "b" => 1.25,
+                    _ if cost.starts_with('8') => 1600.,
+                    _ => -1600.,
+                })
+                .collect();
+            let found = certify(&p, &s, &x);
+            assert_eq!(
+                matches!(found, CertVerdict::Certified(_)),
+                right,
+                "{cost} {maximize}: {found:?}"
+            );
+        }
+        // All plants at their limits, with a second sum of squares. Each of these is
+        // the only point, so a right optimum. The proof needs every row to bend the
+        // right way, and a report may bend either way.
+        for (more, right) in [
+            ("d.. r =e= sum(g, sqr(q(g)));", true),
+            ("d.. r =e= -sum(g, sqr(q(g)));", true),
+            ("d.. r =e= sum(g, sin(q(g)));", true),
+            ("d.. sum(g, sqr(q(g))) =l= 45101;", true),
+            ("d.. sum(g, sqr(q(g))) =g= 45099;", false),
+            ("d.. sum(g, sqr(q(g))) =e= 45100;", false),
+        ] {
+            let (p, s) = generated(&format!(
+                "set g /1*6/; variables q(g), r, z; q.lo(g) = 10; q.up(g) = 50 + 10*ord(g);
+                 equations o, need, d;
+                 o.. z =e= sum(g, (1 + 0.5*ord(g))*sqr(q(g)) + 20*q(g));
+                 need.. sum(g, q(g)) =g= 510; {more}"
+            ));
+            let mut full = [60_f64, 70., 80., 90., 100., 110.].into_iter();
+            let report: f64 = if more.contains("sin") {
+                full.clone().map(f64::sin).sum()
+            } else if more.contains('-') {
+                -45_100.
+            } else {
+                45_100.
+            };
+            let v: Vec<f64> = p
+                .cols
+                .iter()
+                .map(|c| match c.name.as_str() {
+                    "q" => full.next().unwrap(),
+                    "r" if more.contains(" r ") => report,
+                    "z" => 149_100.,
+                    _ => 0.,
+                })
+                .collect();
+            let found = certify(&p, &s, &v);
+            assert_eq!(
+                matches!(found, CertVerdict::Certified(_)),
+                right,
+                "{more}: {found:?}"
+            );
+        }
+    }
+
+    #[test]
     fn out_of_time_the_second_look_leaves_the_refusal() {
         if !available() {
             return;
@@ -4899,7 +5030,7 @@ mod tests {
     }
 
     #[test]
-    fn a_second_look_needs_a_feasible_point_and_proven_curvature() {
+    fn a_second_look_needs_a_feasible_point_and_a_convex_problem() {
         if !available() {
             return;
         }
