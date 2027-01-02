@@ -22,6 +22,7 @@ use crate::proof::{RowLimits, constant_objective, defined_affine, uncertainty, w
 use crate::results::Solution;
 use crate::tape::Program;
 use crate::tape::enclosure::{self, Range};
+use opengams_native::precise::Binary as Precise;
 use std::borrow::Cow;
 use std::cell::Cell;
 use std::collections::HashSet;
@@ -807,6 +808,171 @@ struct TangentSpace {
 /// one that runs out of time, keeps the verdict of the first look.
 pub(crate) fn certify(p: &Problem, s: &Solve, x: &[f64]) -> CertVerdict {
     let started = Instant::now();
+    let verdict = certify_whole(p, s, x, started);
+    // Floats lose a slope under large terms that cancel, as on an asymptote.
+    if matches!(verdict, CertVerdict::Certified(_)) && falls_on(p, s, x, started) == Some(true) {
+        let why = "a step from the point lowers the objective in exact arithmetic";
+        return CertVerdict::FeasibleNonoptimal(RejectReason::CurvatureOrDescent(why.into()));
+    }
+    verdict
+}
+
+/// Whether the row may multiply by a rounded constant. As written, 0.1 is less
+/// than its float, which can make a flat direction fall. A rounded addend only
+/// moves the point.
+fn rounded_factor(r: &Row) -> bool {
+    let rounded = |c: &f64| (c * 4294967296.).fract() != 0.;
+    if let Some(a) = &r.affine {
+        return a.terms.values().any(rounded);
+    }
+    // For each value on the stack: is it a rounded constant as it stands?
+    let mut stack = Vec::new();
+    for &step in &r.folded {
+        let value = match step {
+            Step::Number(c) => rounded(&c),
+            Step::Neg => continue,
+            _ => {
+                let Some(at) = stack.len().checked_sub(step.arity()) else {
+                    return true;
+                };
+                let any = stack.split_off(at).contains(&true);
+                if any && !matches!(step, Step::Binary(Op::Add | Op::Sub)) {
+                    return true;
+                }
+                false
+            }
+        };
+        stack.push(value);
+    }
+    false
+}
+
+/// Whether the objective falls from x, beyond what rounding explains. True is a
+/// proof by example: a feasible point with a lower objective in 448-bit
+/// arithmetic. It needs equations only, each defining a column that occurs
+/// linearly, as z in z =e= f(x). None or false leaves the verdict alone.
+fn falls_on(p: &Problem, s: &Solve, x: &[f64], started: Instant) -> Option<bool> {
+    let rows: Vec<&Row> = p.rows.iter().filter(|r| r.sense != "n").collect();
+    if !opengams_native::precise::available()
+        || rows.iter().any(|r| r.sense != "e" || rounded_factor(r))
+    {
+        return None;
+    }
+    let (n, m) = (p.cols.len(), rows.len());
+    let graph = compile(n, rows.iter().copied(), s.line).ok()?;
+    let mut defines: Vec<bool> = p.cols.iter().map(|c| c.lo != c.up).collect();
+    for &[a, b] in graph.hessian_pattern() {
+        (defines[a as usize], defines[b as usize]) = (false, false);
+    }
+    let mut columns = vec![Vec::new(); m];
+    let mut uses = vec![Vec::new(); n];
+    for &[i, j] in graph.jacobian_pattern() {
+        columns[i as usize].push(j as usize);
+        uses[j as usize].push(i as usize);
+    }
+    // Take out a row that alone still holds a defined column, until none is left.
+    let (mut order, mut done) = (Vec::new(), vec![false; m]);
+    let mut left: Vec<usize> = uses.iter().map(Vec::len).collect();
+    let mut ready: Vec<usize> = (0..n).filter(|&j| defines[j] && left[j] == 1).collect();
+    while let Some(d) = ready.pop() {
+        let Some(&i) = uses[d].iter().find(|&&i| !done[i]) else {
+            continue;
+        };
+        done[i] = true;
+        order.push((i, d));
+        for &j in &columns[i] {
+            left[j] -= 1;
+            if defines[j] && left[j] == 1 {
+                ready.push(j);
+            }
+        }
+    }
+    let mut defined = vec![false; n];
+    order.iter().for_each(|&(_, d)| defined[d] = true);
+    if order.len() != m || !*defined.first()? {
+        return None;
+    }
+    // The objective and its slopes in the other columns, where these move by t.
+    let look = |t: &[f64]| -> Option<(Range, Vec<Range>)> {
+        let mut at = x.iter().zip(t);
+        let mut at: Vec<Range> = at
+            .by_ref()
+            .map(|(&v, &t)| Range::number(v)?.binary(Precise::Add, &Range::number(t)?))
+            .collect::<Option<_>>()?;
+        let mut seen = Vec::new();
+        for &(i, d) in order.iter().rev() {
+            if out_of_time(p, started) {
+                return None;
+            }
+            at[d] = Range::number(0.)?;
+            let (value, slopes) = graph.row_at(i, &at)?;
+            let c = slopes.get(&d)?.scale(1.)?;
+            // A compiled row is lhs - rhs, and linear in d.
+            at[d] = value.neg()?.binary(Precise::Div, &c)?;
+            let [lo, hi] = at[d].ends()?;
+            if lo < p.cols[d].lo || hi > p.cols[d].up {
+                return None;
+            }
+            seen.push((d, c, slopes));
+        }
+        let mut grad: Vec<Range> = (0..n).map(|_| Range::number(0.)).collect::<Option<_>>()?;
+        grad[0] = Range::number(if s.maximize { -1. } else { 1. })?;
+        for (d, c, slopes) in seen.iter().rev() {
+            let price = grad[*d].binary(Precise::Div, c)?;
+            for (&j, slope) in slopes.iter().filter(|&(j, _)| j != d) {
+                let less = price.binary(Precise::Mul, slope)?;
+                grad[j] = grad[j].binary(Precise::Sub, &less)?;
+            }
+        }
+        let value = at[0].scale(if s.maximize { -1. } else { 1. })?;
+        Some((value, grad))
+    };
+    let (value, grad) = look(&vec![0.; n])?;
+    let sign = |g: &Range| {
+        let [lo, hi] = g.ends()?;
+        Some(if lo > 0. {
+            1.
+        } else if hi < 0. {
+            -1.
+        } else {
+            0.
+        })
+    };
+    // Downhill, by more than rounding of the point and the solver's accuracy
+    // (`near`), and by a long step (`far`) that stays within the bounds.
+    let (mut near, mut far) = (vec![0.; n], vec![0.; n]);
+    for (j, c) in p.cols.iter().enumerate() {
+        let way = -sign(&grad[j])?;
+        let step = way * (1e-9 * x[j].abs()).max(1.);
+        if !defined[j] && way != 0. && (c.lo..=c.up).contains(&(x[j] + step)) {
+            (near[j], far[j]) = (way * (1e-12 * x[j].abs()).max(1e-6), step);
+        }
+    }
+    if far.iter().all(|&t| t == 0.) {
+        return Some(false);
+    }
+    let behind: Vec<f64> = near.iter().map(|t| -t).collect();
+    let (back, ahead, end) = (look(&behind)?.1, look(&near)?.1, look(&far)?.1);
+    // Keep the columns whose slope holds its sign all the way and changes on it:
+    // a constant slope can be rounding of the coefficients.
+    for j in 0..n {
+        let way = sign(&grad[j])?;
+        let [here, there] = [&grad[j], &end[j]].map(|g| g.ends().map(|e| e[0]));
+        let holds = [&back[j], &ahead[j], &end[j]]
+            .iter()
+            .all(|g| sign(g) == Some(way));
+        if !holds || (there? - here?).abs() <= 1e-9 * here?.abs() {
+            far[j] = 0.;
+        }
+    }
+    if far.iter().all(|&t| t == 0.) {
+        return Some(false);
+    }
+    // Subtract before rounding: a small fall of a large value counts.
+    Some(look(&far)?.0.binary(Precise::Sub, &value)?.ends()?[1] < 0.)
+}
+
+fn certify_whole(p: &Problem, s: &Solve, x: &[f64], started: Instant) -> CertVerdict {
     let late = |work: usize| work > FACTOR_WORK_LIMIT || out_of_time(p, started);
     let first = certify_inner(p, s, x, true, false, started);
     if matches!(

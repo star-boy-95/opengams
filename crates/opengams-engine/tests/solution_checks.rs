@@ -140,6 +140,156 @@ fn nlp_certification_counterexamples() {
                 "asymptote+sqrcancel 1e8+{off} ({solver}): {s}"
             );
         }
+        // Issue #222: cancelling squares wrapping exp(-(x-1e8)), all 11 starts.
+        for off in [
+            20.0, 25.0, 28.0, 30.0, 33.0, 36.0, 36.75, 37.0, 38.0, 39.0, 40.0,
+        ] {
+            let s = run_nlp(&format!(
+                "variables z, x; x.l = 1e8 + {off}; equation o;
+                 o.. z =e= sqr(x - 1e8) + exp(-(x - 1e8)) - sqr(x - 1e8);
+                 model m /all/; option nlp = {solver}; solve m using nlp min z;"
+            ));
+            let ms = s["model_status"].as_i64().unwrap();
+            assert!(
+                !matches!(ms, 1 | 2),
+                "issue #222 sqr+exp-sqr 1e8+{off} ({solver}): {s}"
+            );
+        }
+        // Related cancelling asymptotes: maximize, negative side, 1/x, linear-row cancellation.
+        for (label, body) in [
+            (
+                "sqr-exp-sqr max",
+                "variables z, x; x.l = 100000038; equation o;
+                 o.. z =e= sqr(x - 1e8) - exp(-(x - 1e8)) - sqr(x - 1e8);
+                 model m /all/; solve m using nlp max z;",
+            ),
+            (
+                "sqr+exp-sqr neg side",
+                "variables z, x; x.l = -100000038; equation o;
+                 o.. z =e= sqr(x + 1e8) + exp(x + 1e8) - sqr(x + 1e8);
+                 model m /all/; solve m using nlp min z;",
+            ),
+            (
+                "sqr+1/x-sqr",
+                "variables z, x; x.lo = 1; x.l = 1e9; equation o;
+                 o.. z =e= sqr(x) + 1/x - sqr(x);
+                 model m /all/; solve m using nlp min z;",
+            ),
+            (
+                "linear row + exp",
+                "variables z, x, w; x.l = 100000038; w.l = 38; equations o, c;
+                 c.. w =e= x - 1e8; o.. z =e= w + exp(-(x - 1e8)) - (x - 1e8);
+                 model m /all/; solve m using nlp min z;",
+            ),
+            (
+                "linear row + exp neg side",
+                "variables z, x, w; x.l = -100000038; w.l = -38; equations o, c;
+                 c.. w =e= x + 1e8; o.. z =e= w + exp(x + 1e8) - (x + 1e8);
+                 model m /all/; solve m using nlp min z;",
+            ),
+            (
+                "linear row + exp max",
+                "variables z, x, w; x.l = 100000038; w.l = 38; equations o, c;
+                 c.. w =e= x - 1e8; o.. z =e= w - exp(-(x - 1e8)) - (x - 1e8);
+                 model m /all/; solve m using nlp max z;",
+            ),
+            (
+                "linear row + 1/x",
+                "variables z, x, w; x.lo = 1; x.l = 1e9; w.l = 1e9; equations o, c;
+                 c.. w =e= x; o.. z =e= w + 1/x - x;
+                 model m /all/; solve m using nlp min z;",
+            ),
+        ] {
+            let s = run_nlp(&format!("option nlp = {solver}; {body}"));
+            let ms = s["model_status"].as_i64().unwrap();
+            assert!(!matches!(ms, 1 | 2), "{label} ({solver}): {s}");
+        }
+        // Real minima with large cancelling terms must remain 2/1.
+        for (label, body) in [
+            (
+                "sqr(x-1e8) alone",
+                "variables z, x; x.l = 100000010; equation o;
+                 o.. z =e= sqr(x - 1e8);
+                 model m /all/; solve m using nlp min z;",
+            ),
+            (
+                "expanded sqr at 1e8",
+                "variables z, x; x.l = 100000010; equation o;
+                 o.. z =e= sqr(x) - 2e8*x + 1e16;
+                 model m /all/; solve m using nlp min z;",
+            ),
+            (
+                "constrained sum of squares at 1e8",
+                "variables z, x, y; x.l = 1e8; y.l = 1e8; equations o, c;
+                 o.. z =e= sqr(x - 1e8) + sqr(y - 1e8); c.. x + 2*y =e= 3e8 + 1;
+                 model m /all/; solve m using nlp min z;",
+            ),
+        ] {
+            let s = run_nlp(&format!("option nlp = {solver}; {body}"));
+            assert_eq!(s["model_status"], 2, "{label} ({solver}): {s}");
+        }
+    }
+
+    // A strict minimum with zero curvature, u^4/12 in u = x - level.
+    for level in ["0", "1e6", "1e7", "1e8"] {
+        let s = run_nlp(&format!(
+            "variables z, x; x.l = {level}; equation o;
+             o.. z =e= exp(x - {level}) + exp(-(x - {level})) - 2 - sqr(x - {level});
+             model m /all/; option nlp = auglag; solve m using nlp min z;"
+        ));
+        assert_eq!(s["model_status"], 2, "quartic at {level}: {s}");
+    }
+
+    // Right optima the first version of the exact slopes for #222 lost: slopes of
+    // 1e-17 at zero, flat columns, and a large model (here without its reslim).
+    for (label, source) in [
+        (
+            "o1_zero",
+            "option nlp=auglag; variables z,w,x; equations o,c; o.. z =e= w + sqr(x) - x; c.. w =e= x; model m/all/; solve m using nlp min z;",
+        ),
+        (
+            "o1b_leastsquares",
+            "option nlp=ipopt; option dnlp=ipopt; variables z,a,r1,r2,r3; equations o,c,d,e; o.. z =e= sqr(r1)+sqr(r2)+sqr(r3); c.. r1 =e= a-1; d.. r2 =e= a; e.. r3 =e= a+1; a.l=0.1; r1.l=0.1; r2.l=0.1; r3.l=0.1; model m/all/; solve m using dnlp min z;",
+        ),
+        (
+            "o2_column",
+            "option nlp=ipopt; variables z,x,y; x.l=3; equations o; o.. z =e= exp(y) - y + sqr(x) - x*x; model m/all/; solve m using nlp min z;",
+        ),
+        (
+            "o2b_strict",
+            "option nlp=ipopt; option dnlp=ipopt; variables z,x,y; x.l=5; equations o; o.. z =e= sqr(y-1) + 1e4*sqr(x) + 0.001*power(x-5,4) - 1e4*sqr(x); model m/all/; solve m using dnlp min z;",
+        ),
+        (
+            "f1_flat",
+            "option nlp=auglag; variables z,x,y; x.l=1; equations o; o.. z =e= sqr(x-1)+exp(y)-exp(y); model m/all/; solve m using nlp min z;",
+        ),
+        (
+            "f2_hidden",
+            "option nlp=auglag; variables z,x; x.l=1; equations o; o.. z =e= exp(x)+1e-18*sqr(exp(x-1)-1)-exp(x); model m/all/; solve m using nlp min z;",
+        ),
+        (
+            "f3_hidden1",
+            "option nlp=auglag; variables z,x; x.l=1; equations o; o.. z =e= 1e18*exp(x-1)+power(x-1,4)-1e18*exp(x-1); model m/all/; solve m using nlp min z;",
+        ),
+        (
+            "f4_row",
+            "option nlp=ipopt; variables z,x,y; x.l=1; y.l=1; equations o,c; o.. z =e= y-x+1e-10*sqr(x); c.. y=g=x; model m/all/; solve m using nlp min z;",
+        ),
+        (
+            "f5_row4",
+            "option nlp=ipopt; variables z,x,y; x.l=1e-8; y.l=1e-8; equations o,c; o.. z =e= y-x+power(x,4); c.. y=e=x; model m/all/; solve m using nlp min z;",
+        ),
+        (
+            "f6_third",
+            "option nlp=auglag; variables z,x,y; x.l=1; y.l=3; equations o,c; o.. z =e= y-3*x+1e-16*sqr(x-1); c.. y/3=e=x; model m/all/; solve m using nlp min z;",
+        ),
+        (
+            "o3_time",
+            "option nlp=ipopt; set i/1*300/; alias(i,j); variables z,x(i),w(i); x.l(i)=1; equations o,c(i); o.. z =e= sum(i,exp(x(i))-x(i)); c(i).. w(i) =e= sum(j,x(j)*x(j)) + x(i)*x(i++1); model m/all/; solve m using nlp min z;",
+        ),
+    ] {
+        let s = run_nlp(source);
+        assert_eq!(s["model_status"], 2, "{label}: {s}");
     }
 
     // 1b. Valid smooth unbounded minima at x* = 0 must confirm 2/1 with both solvers.
