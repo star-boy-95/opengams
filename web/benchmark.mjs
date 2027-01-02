@@ -300,7 +300,7 @@ async function pass(name, limits, base, url) {
   }
   await run.close();
 
-  let requests = 0;
+  let network = 0, cached = 0;
   const idle = await offline();
   await sleep(2000);
   const idleMemory = await idle.run.memory();
@@ -309,12 +309,17 @@ async function pass(name, limits, base, url) {
   for (const tc of CASES) {
     // A new browser for each model, so that its peak is its own.
     ({run, page} = await offline());
-    const count = () => { requests++; };
-    run.context.on('request', request => { if (!/^(blob|data):/.test(request.url())) count(); });
+    const seen = [];
+    run.context.on('request', request => { if (!/^(blob|data):/.test(request.url())) seen.push(request); });
     const first = await solve(page, tc);
     const memory = await run.memory();
     const times = [first];
     while (times.length < tc.repeats) times.push(await solve(page, tc));
+    // What the service worker answers from its cache does not use the network.
+    for (const request of seen) {
+      if ((await request.response().catch(() => null))?.fromServiceWorker()) cached++;
+      else network++;
+    }
     await run.close();
     cases.push({name: tc.name, runs: times.length, solveWallMs: summary(times.map(t => t.wallMs)),
       workerMs: summary(times.map(t => t.elapsedMs)), engineWasmMiB: mib(first.engineBytes),
@@ -322,10 +327,11 @@ async function pass(name, limits, base, url) {
     console.log(name, '·', tc.name, '·', cases.at(-1).solveWallMs.median, 'ms');
   }
   assert.deepEqual(errors, []);
-  assert.equal(requests, 0, 'A run made a request');
+  assert.equal(network, 0, 'A run made a network request');
   return {name, limits, firstVisitReadyMs: firstVisitMs,
     coldStartFromCache: {pageReadyMs: summary(cold), browserLaunchToReadyMs: summary(whole)},
-    offlineReloadReadyMs: summary(reload), idleMemory, cases, requestsDuringRuns: requests};
+    offlineReloadReadyMs: summary(reload), idleMemory, cases,
+    duringRuns: {networkRequests: network, answeredFromCache: cached}};
 }
 
 function distSize() {
@@ -369,7 +375,7 @@ function markdown(result) {
       '| --- | ---: | ---: | ---: | ---: |',
       `| No solve | — | ${memory(p.idleMemory)} |`,
       ...p.cases.map(c => `| ${c.name} | ${c.solveWallMs.median} | ${memory(c.memory)} |`), '',
-      `Requests during the runs: ${p.requestsDuringRuns}.`, '');
+      `Network requests during the runs: ${p.duringRuns.networkRequests}. Files answered from the offline copy: ${p.duringRuns.answeredFromCache}.`, '');
   }
   lines.push('This is not a measurement on a laptop with 4 to 8 GB of memory.', '');
   return lines.join('\n');
