@@ -117,7 +117,13 @@ impl Runtime<'_> {
         }
         let result = match name {
             "handlestatus" => grid.jobs.get(&id).map_or(0., |j| j.status().into()),
-            "handlecollect" => grid.collect(id)?,
+            "handlecollect" => {
+                let r = grid.collect(id)?;
+                if !grid.pending.is_empty() {
+                    self.has_pending_grid.set(true);
+                }
+                r
+            }
             "handledelete" => grid.delete(n)?,
             "handlesubmit" => grid.resubmit(n)?,
             _ => return Err(Diagnostic::gap(line, "unknown handle operation")),

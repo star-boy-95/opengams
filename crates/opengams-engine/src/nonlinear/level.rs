@@ -276,6 +276,7 @@ fn without_zeros(p: &Problem, start: &[f64]) -> Problem {
             if r.pair.is_some_and(|j| !free(p, j)) {
                 continue;
             }
+            // A row without a value at a point says nothing there, linear or not.
             let only = |x: &[f64]| {
                 let at = r.evaluate(x)?;
                 let mut moves = at
@@ -686,6 +687,14 @@ fn size(p: &Problem, r: &Row, x: &[f64]) -> Option<(f64, f64)> {
     Some((size, r.accurate(x, &at).abs()))
 }
 
+/// Only the size of the terms of a row that can change (avoids `accurate` when
+/// the misfit is unused, e.g. at `start`).
+fn term_size(p: &Problem, r: &Row, x: &[f64]) -> Option<f64> {
+    let at = r.evaluate(x)?;
+    let terms = at.gradient.iter().filter(|(j, _)| free(p, **j));
+    Some(terms.map(|(&j, g)| (g * x[j]).abs()).sum())
+}
+
 /// Whether every equation holds well for the size of its own terms.
 fn holds(p: &Problem, s: &Solve, x: &[f64]) -> bool {
     let mut rows = binding(p, s, x).into_iter();
@@ -749,7 +758,7 @@ fn shrunk(p: &Problem, s: &Solve, start: &[f64], x: &[f64], zeros: bool) -> bool
         };
         misfit > 1e-3 * now
             && !(zeros && now == 0. && r.affine.is_some())
-            && size(p, r, start).is_some_and(|(then, _)| now.max(misfit) * FALL < then)
+            && term_size(p, r, start).is_some_and(|then| now.max(misfit) * FALL < then)
     })
 }
 
@@ -763,15 +772,24 @@ fn nothing(p: &Problem, s: &Solve, start: &[f64], x: &[f64], only: bool) -> bool
     };
     let mcp = s.kind == "mcp";
     // Far above the level of the start, rounding is more than the check
-    // allows. There no row may get worse.
-    let far = !meets(p, s, x);
+    // allows. There no row may get worse. An accepted solution can be such a
+    // point too, if only the exact one beside it meets the equations.
+    let meets_x = meets(p, s, x);
+    let far = !meets_x;
     let no_worse = |at: &[f64]| {
         p.rows.iter().all(|r| {
             let miss = |x: &[f64]| r.residual(x).map_or(f64::INFINITY, f64::abs);
             miss(at) <= miss(x).max(1e-6)
         })
     };
-    let holds = |at: &[f64]| meets(p, s, at) || far && no_worse(at);
+    let holds = |at: &[f64]| {
+        let ok = if meets_x && !mcp && at.len() == p.cols.len() {
+            square::solved_from(p, x, at).unwrap_or(false)
+        } else {
+            meets(p, s, at)
+        };
+        ok || far && no_worse(at)
+    };
     let mut sizes = vec![1e-4, 1e-6, 1e-8, 1e-10, 1e-13];
     sizes.dedup_by_key(|least| small(*least));
     sizes.iter().any(|&least| {
@@ -1757,6 +1775,47 @@ mod tests {
                 assert_eq!(status, 16, "{source}");
                 assert!(x.iter().all(|v| v.abs() < 1e-3), "{x:?}");
             }
+        }
+    }
+
+    /// No number is as near to 1e12/3 as the check asks. The solution is
+    /// known to lie between two, and the reported level alone fails.
+    #[test]
+    fn a_solution_between_two_numbers_stays_beside_a_0() {
+        for (status, x) in values(
+            "variables x,y; equations a,b; x.l=1e11; y.l=1;
+            a.. x =e= 1e12/3+10*y; b.. sqr(y) =e= 0;
+            model m/all/; option cns=mcp; solve m using cns;",
+        ) {
+            assert_eq!(status, 16, "{x:?}");
+            assert!((x[0] * 3e-12 - 1.).abs() < 1e-12 && x[1].abs() < 1e-3);
+        }
+    }
+
+    /// In large units an accepted point can miss the absolute check by
+    /// rounding alone. Its status does not say that it passes.
+    #[test]
+    fn a_solution_in_large_units_stays_beside_a_0() {
+        for (status, x) in values(
+            "variables q,z,w; equations a,b,c; q.l=1.1e7; z.l=1000; w.l=1;
+            a.. q*q*q =e= 1.3e21; b.. sqr(z)+z*w =e= 0; c.. w*w*w =e= 7;
+            model m/a.q,b.z,c.w/; solve m using mcp;",
+        ) {
+            assert_eq!(status, 1, "{x:?}");
+            assert!((x[0] / 10913928.8306 - 1.).abs() < 1e-9 && x[1].abs() < 1e-6);
+        }
+    }
+
+    /// At the start the first row is no number, so it holds no column at 0.
+    #[test]
+    fn a_linear_row_that_overflows_at_the_start_fixes_nothing() {
+        for (status, x) in values(
+            "variables x,y; equations a,b; x.l=1; y.l=1e200;
+            a.. 1e200*y =e= 0; b.. x =e= 1;
+            model m/all/; option cns=mcp; solve m using cns;",
+        ) {
+            assert_eq!(status, 16, "{x:?}");
+            assert!(x.contains(&0.) && x.contains(&1.), "{x:?}");
         }
     }
 

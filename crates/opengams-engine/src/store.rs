@@ -5,10 +5,102 @@ use crate::arithmetic::{UNDF, is_na, number, truth};
 use crate::ast::{Key, Labels};
 use crate::error::Result;
 use serde_json::{Value, json};
+use std::borrow::Borrow;
 use std::cell::{OnceCell, RefCell};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::hash::{BuildHasherDefault, Hash, Hasher};
 use std::ops::Bound::{Included, Unbounded};
 use std::rc::Rc;
+
+/// Fast multiplicative hasher for short `u32` label slices.
+#[derive(Default, Clone, Copy)]
+pub(crate) struct KeyHasher(u64);
+
+impl Hasher for KeyHasher {
+    #[inline]
+    fn write(&mut self, bytes: &[u8]) {
+        let (chunks, rem) = bytes.as_chunks::<4>();
+        for &chunk in chunks {
+            self.write_u32(u32::from_ne_bytes(chunk));
+        }
+        for &b in rem {
+            let prod = u128::from(self.0 ^ u64::from(b)) * 0x9e37_79b9_7f4a_7c15;
+            self.0 = prod as u64 ^ (prod >> 64) as u64;
+        }
+    }
+    #[inline]
+    fn write_u32(&mut self, i: u32) {
+        let prod = u128::from(self.0 ^ u64::from(i)) * 0x9e37_79b9_7f4a_7c15;
+        self.0 = prod as u64 ^ (prod >> 64) as u64;
+    }
+    #[inline]
+    fn write_usize(&mut self, i: usize) {
+        let prod = u128::from(self.0 ^ (i as u64)) * 0x9e37_79b9_7f4a_7c15;
+        self.0 = prod as u64 ^ (prod >> 64) as u64;
+    }
+    #[inline]
+    fn finish(&self) -> u64 {
+        self.0
+    }
+}
+
+/// Inline key storage avoiding heap allocations for up to 4 labels (the common
+/// case across all GAMS tables), while supporting `&[u32]` lookups via `Borrow`.
+#[derive(Clone, Debug)]
+pub(crate) enum InlineKey {
+    Inline { len: u8, data: [u32; 4] },
+    Heap(Box<[u32]>),
+}
+
+impl InlineKey {
+    #[inline]
+    pub(crate) fn from_slice(key: &[u32]) -> Self {
+        if key.len() <= 4 {
+            let mut data = [0u32; 4];
+            data[..key.len()].copy_from_slice(key);
+            Self::Inline {
+                len: key.len() as u8,
+                data,
+            }
+        } else {
+            Self::Heap(key.into())
+        }
+    }
+    #[inline]
+    pub(crate) fn as_slice(&self) -> &[u32] {
+        match self {
+            Self::Inline { len, data } => &data[..usize::from(*len)],
+            Self::Heap(b) => b,
+        }
+    }
+}
+
+impl Borrow<[u32]> for InlineKey {
+    #[inline]
+    fn borrow(&self) -> &[u32] {
+        self.as_slice()
+    }
+}
+
+impl PartialEq for InlineKey {
+    #[inline]
+    fn eq(&self, other: &Self) -> bool {
+        self.as_slice() == other.as_slice()
+    }
+}
+impl Eq for InlineKey {}
+
+impl Hash for InlineKey {
+    #[inline]
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        self.as_slice().hash(state);
+    }
+}
+
+pub(crate) type FastMap<V> = HashMap<InlineKey, V, BuildHasherDefault<KeyHasher>>;
+pub(crate) type FastSet = HashSet<InlineKey, BuildHasherDefault<KeyHasher>>;
+
+const FAST_THRESHOLD: usize = 16;
 
 /// Lazy secondary indexes for the common cases where the remaining
 /// free position is not the final one. Existing indexes receive point
@@ -208,6 +300,7 @@ pub struct Parameter {
     pub description: String,
     pub domain: Vec<String>,
     pub values: BTreeMap<Key, f64>,
+    pub(crate) fast: OnceCell<FastMap<f64>>,
     pub data: bool,
     pub given: bool,
     pub scalar: bool,
@@ -221,11 +314,45 @@ pub struct Parameter {
 }
 
 impl Parameter {
+    #[inline]
     pub fn get(&self, key: &[u32]) -> f64 {
+        if self.values.is_empty() {
+            return 0.0;
+        }
+        if self.values.len() >= FAST_THRESHOLD {
+            let map = self.fast.get_or_init(|| {
+                let mut m =
+                    FastMap::with_capacity_and_hasher(self.values.len(), Default::default());
+                for (k, &v) in &self.values {
+                    m.insert(InlineKey::from_slice(k), v);
+                }
+                m
+            });
+            return map.get(key).copied().unwrap_or(0.0);
+        }
         self.values.get(key).copied().unwrap_or(0.0)
+    }
+    #[inline]
+    pub(crate) fn contains_key(&self, key: &[u32]) -> bool {
+        if self.values.len() >= FAST_THRESHOLD {
+            let map = self.fast.get_or_init(|| {
+                let mut m =
+                    FastMap::with_capacity_and_hasher(self.values.len(), Default::default());
+                for (k, &v) in &self.values {
+                    m.insert(InlineKey::from_slice(k), v);
+                }
+                m
+            });
+            return map.contains_key(key);
+        }
+        self.values.contains_key(key)
+    }
+    pub(crate) fn invalidate_fast(&mut self) {
+        self.fast.take();
     }
     pub fn clear(&mut self) {
         self.reverse.invalidate();
+        self.fast.take();
         self.values.clear();
         self.special = false;
         self.value_version = self.value_version.wrapping_add(1);
@@ -233,6 +360,7 @@ impl Parameter {
     }
     pub fn replace(&mut self, mut values: BTreeMap<Key, f64>) {
         self.reverse.invalidate();
+        self.fast.take();
         values.retain(|_, v| truth(*v));
         self.special = values.values().any(|x| !x.is_finite());
         self.values = values;
@@ -244,6 +372,13 @@ impl Parameter {
         self.value_version = self.value_version.wrapping_add(1);
         let present = truth(value);
         self.reverse.update(&key, present);
+        if let Some(map) = self.fast.get_mut() {
+            if present {
+                map.insert(InlineKey::from_slice(&key), value);
+            } else {
+                map.remove(key.as_slice());
+            }
+        }
         self.special |= !value.is_finite();
         let structural = if present {
             let new_special = !value.is_finite() || value == 0.0;
@@ -364,6 +499,33 @@ mod tests {
         assert_eq!(p.values.len(), 1);
         assert_eq!(p.get(&[2]).to_bits(), (-0.0_f64).to_bits());
     }
+    #[test]
+    fn fast_hash_index_tracks_parameter_updates_and_invalidation() {
+        let mut p = Parameter::default();
+        for i in 0..32u32 {
+            p.set(vec![i, i + 1], f64::from(i + 1));
+        }
+        // Trigger lazy FastMap build and verify exact lookups.
+        for i in 0..32u32 {
+            assert_eq!(p.get(&[i, i + 1]), f64::from(i + 1));
+            assert!(p.contains_key(&[i, i + 1]));
+        }
+        assert_eq!(p.get(&[99, 100]), 0.0);
+        // Point overwrite, EPS write, and zero removal update FastMap in-place.
+        p.set(vec![5, 6], -0.0);
+        assert_eq!(p.get(&[5, 6]).to_bits(), (-0.0_f64).to_bits());
+        assert!(p.contains_key(&[5, 6]));
+        p.set(vec![5, 6], 0.0);
+        assert!(!p.contains_key(&[5, 6]));
+        assert_eq!(p.get(&[5, 6]), 0.0);
+        // Wide keys (> 4 labels) use Heap variant cleanly.
+        let wide = vec![1, 2, 3, 4, 5];
+        p.set(wide.clone(), 42.0);
+        assert_eq!(p.get(&wide), 42.0);
+        p.clear();
+        assert_eq!(p.get(&[0, 1]), 0.0);
+        assert_eq!(p.get(&wide), 0.0);
+    }
 }
 
 #[derive(Default, Debug)]
@@ -381,6 +543,7 @@ pub struct Set {
     pub positions: OnceCell<HashMap<Key, usize>>,
     pub ordered: OnceCell<Vec<Key>>,
     pub(crate) membership: OnceCell<Option<membership::Members>>,
+    pub(crate) fast_members: OnceCell<FastSet>,
     pub(crate) parents: membership::Parents,
     /// Goes up with every change that can add members, by which a loop
     /// notices that more tuples may meet its condition.
@@ -417,6 +580,7 @@ impl Set {
         self.positions.take();
         self.ordered.take();
         self.membership.take();
+        self.fast_members.take();
         self.parents = Default::default();
     }
     /// Add or remove one member and keep the secondary indexes.

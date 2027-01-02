@@ -3,7 +3,7 @@
 //! Unsupported keys and failed membership checks go back through eval so the
 //! original diagnostic, source mode and singleton handling stay in force.
 use super::{Domain, Env, Expr, Id, Key, Label, Op, Reference, Result, Runtime};
-use crate::fields::{Fields, SCALE};
+use crate::fields::{Fields, LOWER, SCALE, UPPER};
 use crate::source::Mode;
 use crate::store::{Parameter, Set};
 use std::collections::HashMap;
@@ -25,9 +25,15 @@ pub(crate) struct Read<'a> {
 
 pub(super) enum Part<'a> {
     Literal(Label),
-    Index(&'a str, Option<&'a Set>),
+    Index(&'a str, Option<&'a Set>, std::cell::Cell<usize>),
     /// A constant lag or lead on an index of the given set.
-    Shift(&'a str, &'a Set, Shift, Option<&'a Set>),
+    Shift(
+        &'a str,
+        &'a Set,
+        Shift,
+        Option<&'a Set>,
+        std::cell::Cell<usize>,
+    ),
 }
 
 pub(super) struct Shift {
@@ -124,7 +130,7 @@ impl<'a> Read<'a> {
                     Part::Literal(label)
                 }
                 Expr::Ref(index) if index.args.is_empty() && index.attr.is_empty() => {
-                    Part::Index(&index.name, domain)
+                    Part::Index(&index.name, domain, std::cell::Cell::new(0))
                 }
                 &Expr::Binary(op @ (Op::Add | Op::Sub | Op::Lead | Op::Lag), base, offset)
                     if let Expr::Ref(index) = &rt.program.exprs[base].expr
@@ -133,7 +139,7 @@ impl<'a> Read<'a> {
                 {
                     let set = rt.set(&index.name)?;
                     let shift = Shift::resolve(rt, set, op, offset, rt.program.exprs[id].line)?;
-                    Part::Shift(&index.name, set, shift, domain)
+                    Part::Shift(&index.name, set, shift, domain, std::cell::Cell::new(0))
                 }
                 _ => return None,
             })
@@ -173,8 +179,8 @@ impl<'a> Read<'a> {
         self.resolved = false;
         for (slot, part) in self.key.iter_mut().zip(&self.parts) {
             *slot = match part {
-                Part::Shift(name, set, shift, domain) => {
-                    let &[label] = env.get(name)?.as_slice() else {
+                Part::Shift(name, set, shift, domain, hint) => {
+                    let &[label] = env.get_cached(name, hint)?.as_slice() else {
                         return None;
                     };
                     let Some(label) = shift.apply(set, label) else {
@@ -196,6 +202,11 @@ impl<'a> Read<'a> {
         Some(match self.source {
             Source::Parameter(p) => p.get(key),
             Source::Relation(s) => crate::arithmetic::flag(s.contains(key)),
+            Source::Field(_, f, Some(n)) if !rt.has_pending_grid.get() => match n {
+                LOWER => f.bounds(key).0,
+                UPPER => f.bounds(key).1,
+                n => f.get(n, key),
+            },
             Source::Field(r, f, which) => rt.field_at(r, f, which, key).ok()?,
         })
     }
@@ -239,7 +250,7 @@ impl<'a> VarRead<'a> {
                     Part::Literal(label)
                 }
                 Expr::Ref(index) if index.args.is_empty() && index.attr.is_empty() => {
-                    Part::Index(&index.name, domain)
+                    Part::Index(&index.name, domain, std::cell::Cell::new(0))
                 }
                 &Expr::Binary(op @ (Op::Add | Op::Sub | Op::Lead | Op::Lag), base, offset)
                     if let Expr::Ref(index) = &rt.program.exprs[base].expr
@@ -248,7 +259,7 @@ impl<'a> VarRead<'a> {
                 {
                     let set = rt.set(&index.name)?;
                     let shift = Shift::resolve(rt, set, op, offset, rt.program.exprs[id].line)?;
-                    Part::Shift(&index.name, set, shift, domain)
+                    Part::Shift(&index.name, set, shift, domain, std::cell::Cell::new(0))
                 }
                 _ => return None,
             });
@@ -268,8 +279,8 @@ impl<'a> VarRead<'a> {
     pub(crate) fn fill_key(&mut self, env: &Env) -> Option<bool> {
         for (slot, part) in self.key.iter_mut().zip(&self.parts) {
             *slot = match part {
-                Part::Shift(name, set, shift, domain) => {
-                    let &[label] = env.get(name)?.as_slice() else {
+                Part::Shift(name, set, shift, domain, hint) => {
+                    let &[label] = env.get_cached(name, hint)?.as_slice() else {
                         return None;
                     };
                     let Some(label) = shift.apply(set, label) else {
@@ -337,7 +348,7 @@ pub(crate) fn records(
     let mut fixed = Vec::with_capacity(read.parts.len());
     let mut slot = None;
     for part in &read.parts {
-        if let Part::Index(name, parent) = *part
+        if let Part::Index(name, parent, _) = *part
             && name == axis
         {
             if slot.replace(fixed.len()).is_some() {
@@ -427,11 +438,11 @@ impl Selection<'_> {
 
 impl Part<'_> {
     pub(super) fn bound(&self, env: &Env) -> Option<Label> {
-        match *self {
+        match self {
             Part::Shift(..) => None,
-            Part::Literal(label) => Some(label),
-            Part::Index(name, domain) => {
-                let &[label] = env.get(name)?.as_slice() else {
+            Part::Literal(label) => Some(*label),
+            Part::Index(name, domain, hint) => {
+                let &[label] = env.get_cached(name, hint)?.as_slice() else {
                     return None;
                 };
                 if domain.is_some_and(|s| !s.contains(&[label])) {

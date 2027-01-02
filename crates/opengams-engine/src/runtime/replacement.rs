@@ -135,6 +135,7 @@ impl Runtime<'_> {
                     queue.push((other.clone(), gone));
                 } else if let Some(p) = self.params.get_mut(other) {
                     p.reverse.invalidate();
+                    p.invalidate_fast();
                     p.values.retain(|k, _| !gone.contains(k));
                     p.value_version = p.value_version.wrapping_add(1);
                     p.structure_version = p.structure_version.wrapping_add(1);

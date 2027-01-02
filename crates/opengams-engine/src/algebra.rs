@@ -107,25 +107,30 @@ impl Affine {
         self.ordered()
             .try_fold(self.constant, |v, (j, c)| Some(v + c * x.get(j)?))
     }
+    fn add_term(&mut self, k: usize, delta: f64) {
+        use std::collections::btree_map::Entry;
+        match self.terms.entry(k) {
+            Entry::Vacant(slot) => {
+                if delta != 0. {
+                    slot.insert(delta);
+                    self.order.push(k);
+                }
+            }
+            Entry::Occupied(mut slot) => {
+                let at = slot.get_mut();
+                *at += delta;
+                if *at == 0. {
+                    slot.remove();
+                    self.order.retain(|&j| j != k);
+                }
+            }
+        }
+    }
     pub(crate) fn add(mut self, other: Self, subtract: bool) -> Self {
         let sign = if subtract { -1.0 } else { 1.0 };
         self.constant += sign * other.constant;
         for (k, v) in other.ordered() {
-            use std::collections::btree_map::Entry;
-            match self.terms.entry(k) {
-                Entry::Vacant(slot) => {
-                    slot.insert(sign * v);
-                    self.order.push(k);
-                }
-                Entry::Occupied(mut slot) => {
-                    let at = slot.get_mut();
-                    *at += sign * v;
-                    if *at == 0. {
-                        slot.remove();
-                        self.order.retain(|&j| j != k);
-                    }
-                }
-            }
+            self.add_term(k, sign * v);
         }
         self
     }
@@ -153,11 +158,14 @@ impl Affine {
 /// Switch representations at the first non-affine operation. This keeps
 /// the collected affine children in their original order when making the
 /// nonlinear tree. Postfix storage handles sums of arbitrary length.
+/// Scalar constants and single-column terms stay inline without heap maps.
 pub(super) enum Form {
+    Const(f64),
+    Term(usize, f64),
     Linear(Affine),
     Other(Vec<Step>),
 }
-use Form::{Linear, Other};
+use Form::{Const, Linear, Other, Term};
 /// Remove only a direct constant child of the outer addition or
 /// subtraction. A literal at the start of the postfix stream may also
 /// belong to a deeper subtree, so check the right operand's extent.
@@ -183,28 +191,65 @@ fn cancel_offset(ops: &mut Vec<Step>, c: f64) -> bool {
 
 impl Form {
     fn number(x: f64) -> Self {
-        Linear(Affine::number(x + 0.))
+        Const(x + 0.)
     }
     fn constant(&self) -> Option<f64> {
         match self {
+            Const(x) => Some(*x),
             Linear(a) if a.terms.is_empty() => Some(a.constant),
             _ => None,
         }
     }
+    fn into_affine(self) -> Affine {
+        match self {
+            Const(x) => Affine::number(x),
+            Term(j, c) => Affine {
+                constant: 0.0,
+                terms: BTreeMap::from([(j, c)]),
+                order: vec![j],
+            },
+            Linear(a) => a,
+            Other(_) => unreachable!(),
+        }
+    }
+    fn scaled_affine(self, x: f64) -> Self {
+        if x == 0.0 {
+            return Const(0.0);
+        }
+        match self {
+            Const(a) => Const(a * x + 0.0),
+            Term(j, c) => {
+                let c = c * x;
+                if c == 0.0 { Const(0.0) } else { Term(j, c) }
+            }
+            Linear(a) => Linear(a.scaled(x)),
+            Other(_) => unreachable!(),
+        }
+    }
     fn append(self, ops: &mut Vec<Step>) {
         match self {
+            Const(x) => ops.push(Step::Number(x)),
+            Term(j, c) => {
+                if c != 1. {
+                    ops.push(Step::Number(c));
+                }
+                ops.push(Step::Column(j));
+                if c != 1. {
+                    ops.push(Step::Binary(Op::Mul));
+                }
+            }
             Linear(a) => a.append(ops),
             Other(v) => ops.extend(v),
         }
     }
     fn ops(self) -> Vec<Step> {
         match self {
-            Linear(a) => {
+            Other(ops) => ops,
+            other => {
                 let mut v = Vec::new();
-                a.append(&mut v);
+                other.append(&mut v);
                 v
             }
-            Other(ops) => ops,
         }
     }
     /// The left-to-right sum starts with a scalar and removes its
@@ -263,56 +308,76 @@ impl Form {
                 ),
             ));
         }
-        Ok(match (self, other) {
-            (Linear(a), Linear(b)) if matches!(op, Op::Add | Op::Sub) => {
-                Linear(a.add(b, op == Op::Sub))
-            }
-            (Linear(a), Linear(b)) if op == Op::Mul && a.terms.is_empty() => {
-                Linear(b.scaled(a.constant))
-            }
-            (Linear(a), Linear(b)) if op == Op::Mul && b.terms.is_empty() => {
-                Linear(a.scaled(b.constant))
-            }
-            (Linear(a), Linear(b)) if op == Op::Div && b.terms.is_empty() => {
-                if b.constant.abs() <= 1e-300 {
-                    return Err(Diagnostic::eval(
-                        line,
-                        "Division by zero in equation expression",
-                    ));
+        if !matches!(self, Other(_)) && !matches!(other, Other(_)) {
+            match op {
+                Op::Add | Op::Sub => {
+                    let sign = if op == Op::Sub { -1.0 } else { 1.0 };
+                    return Ok(match (self, other) {
+                        (Const(a), Const(b)) => Const(a + sign * b),
+                        (Term(j, c), Term(k, d)) if j == k => {
+                            let s = c + sign * d;
+                            if s == 0.0 { Const(0.0) } else { Term(j, s) }
+                        }
+                        (Linear(mut a), Const(b)) => {
+                            a.constant += sign * b;
+                            Linear(a)
+                        }
+                        (Linear(mut a), Term(j, c)) => {
+                            a.add_term(j, sign * c);
+                            Linear(a)
+                        }
+                        (a, b) => Linear(a.into_affine().add(b.into_affine(), op == Op::Sub)),
+                    });
                 }
-                Linear(a.scaled(1.0 / b.constant))
-            }
-            (Linear(a), Linear(b)) if a.terms.is_empty() && b.terms.is_empty() => {
-                let (a, b) = (a.constant, b.constant);
-                // As for a variable: a value fixed at a negative number has whole powers.
-                Self::number(if op == Op::Pow && a < 0. && b.fract() == 0. {
-                    arithmetic::call("power", &[a, b], line)?
-                } else {
-                    arithmetic::binary(op, a, b, line)?
-                })
-            }
-            (Linear(a), Linear(b))
-                if op == Op::Pow && b.terms.is_empty() && matches!(b.constant, 0.0 | 1.0) =>
-            {
-                if b.constant == 0. {
-                    Self::number(1.)
-                } else {
-                    Linear(a)
+                Op::Mul => {
+                    if let Some(c) = self.constant() {
+                        return Ok(other.scaled_affine(c));
+                    }
+                    if let Some(c) = other.constant() {
+                        return Ok(self.scaled_affine(c));
+                    }
+                }
+                Op::Div => {
+                    if let Some(c) = other.constant() {
+                        if c.abs() <= 1e-300 {
+                            return Err(Diagnostic::eval(
+                                line,
+                                "Division by zero in equation expression",
+                            ));
+                        }
+                        return Ok(self.scaled_affine(1.0 / c));
+                    }
+                }
+                _ => {
+                    if let (Some(a), Some(b)) = (self.constant(), other.constant()) {
+                        // As for a variable: a value fixed at a negative number has whole powers.
+                        return Ok(Self::number(
+                            if op == Op::Pow && a < 0. && b.fract() == 0. {
+                                arithmetic::call("power", &[a, b], line)?
+                            } else {
+                                arithmetic::binary(op, a, b, line)?
+                            },
+                        ));
+                    }
+                    if op == Op::Pow
+                        && let Some(b) = other.constant()
+                        && matches!(b, 0.0 | 1.0)
+                    {
+                        return Ok(if b == 0. { Self::number(1.) } else { self });
+                    }
                 }
             }
-            (a, b) => {
-                if op == Op::Div && b.constant().is_some_and(|v| v.abs() <= 1e-300) {
-                    return Err(Diagnostic::eval(
-                        line,
-                        "Division by zero in equation expression",
-                    ));
-                }
-                let mut ops = a.ops();
-                b.append(&mut ops);
-                ops.push(step);
-                Other(ops)
-            }
-        })
+        }
+        if op == Op::Div && other.constant().is_some_and(|v| v.abs() <= 1e-300) {
+            return Err(Diagnostic::eval(
+                line,
+                "Division by zero in equation expression",
+            ));
+        }
+        let mut ops = self.ops();
+        other.append(&mut ops);
+        ops.push(step);
+        Ok(Other(ops))
     }
 }
 
@@ -326,11 +391,18 @@ pub(super) enum Item {
 impl Item {
     fn accumulate(self, term: Form) -> Self {
         let (mut linear, mut nonlinear) = match self {
-            Self::Term(Linear(a)) => (a, Vec::new()),
             Self::Term(Other(v)) => (Affine::default(), v),
+            Self::Term(f) => (f.into_affine(), Vec::new()),
             Self::Sum(a, v) => (a, v),
         };
         match term {
+            Const(c) => linear.constant += c,
+            Term(j, c) => {
+                *linear.terms.entry(j).or_insert_with(|| {
+                    linear.order.push(j);
+                    0.
+                }) += c;
+            }
             Linear(b) => {
                 linear.constant += b.constant;
                 for (j, c) in b.ordered() {
@@ -403,8 +475,8 @@ pub(super) fn fold_marked(
     let mut stack = reduce(ops, line, reductions, start)?;
     match (stack.pop(), stack.is_empty()) {
         (Some(top), true) => Ok(match top.finish() {
-            Linear(a) => (Some(a), Vec::new()),
             Other(v) => (None, v),
+            affine => (Some(affine.into_affine()), Vec::new()),
         }),
         _ => Err(Diagnostic::gap(
             line,
@@ -428,14 +500,14 @@ pub(super) fn reduce(
         let top = match op {
             Step::Number(x) if !x.is_finite() => return Err(activity::nonfinite(x, line)),
             Step::Number(x) => Form::number(x),
-            Step::Column(j) => Linear(Affine::column(j)),
+            Step::Column(j) => Term(j, 1.0),
             Step::Absent(_) => return Err(bad()),
             Step::Neg => match stack.pop().ok_or_else(bad)?.finish() {
-                Linear(a) => Linear(a.scaled(-1.)),
                 Other(mut v) => {
                     v.push(op);
                     Other(v)
                 }
+                affine => affine.scaled_affine(-1.),
             },
             Step::Binary(operator) => {
                 let b = stack.pop().ok_or_else(bad)?.finish();
@@ -675,5 +747,37 @@ mod tests {
             4
         );
         assert!(collect(&[Neg], 2).is_err());
+    }
+    #[test]
+    fn inline_const_and_term_preserve_exact_folding_and_zero_scaling() {
+        // 3*x0 - 3*x0 cancels to exact Const(0.0); 0*x0 cancels; (2*x0)/4 = 0.5*x0; x0**0 = 1.
+        let cancel = [
+            Number(3.),
+            Column(0),
+            Binary(Op::Mul),
+            Number(3.),
+            Column(0),
+            Binary(Op::Mul),
+            Binary(Op::Sub),
+        ];
+        let a = collect(&cancel, 1).unwrap().unwrap();
+        assert_eq!(a.constant.to_bits(), 0.0_f64.to_bits());
+        assert!(a.terms.is_empty());
+        let scaled = [
+            Number(2.),
+            Column(0),
+            Binary(Op::Mul),
+            Number(4.),
+            Binary(Op::Div),
+            Number(-0.0),
+            Binary(Op::Add),
+        ];
+        let a = collect(&scaled, 1).unwrap().unwrap();
+        assert_eq!(a.constant.to_bits(), 0.0_f64.to_bits());
+        assert_eq!(a.terms, BTreeMap::from([(0, 0.5)]));
+        let pow0 = [Column(0), Number(0.), Binary(Op::Pow)];
+        let a = collect(&pow0, 1).unwrap().unwrap();
+        assert_eq!(a.constant, 1.0);
+        assert!(a.terms.is_empty());
     }
 }

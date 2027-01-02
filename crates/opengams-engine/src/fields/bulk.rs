@@ -142,8 +142,14 @@ impl Fields {
     pub fn reset(&mut self, n: usize, key: &Key) {
         let old = self.get(n, key);
         if self.covered(n) {
+            if let Some(map) = self.fast[n].get_mut() {
+                map.insert(crate::store::InlineKey::from_slice(key), self.base[n]);
+            }
             self.values[n].insert(key.clone(), self.base[n]);
         } else {
+            if let Some(map) = self.fast[n].get_mut() {
+                map.remove(key.as_slice());
+            }
             self.values[n].remove(key);
         }
         let new = self.get(n, key);
