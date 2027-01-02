@@ -390,7 +390,12 @@ fn external(p: &Problem, s: &Solve, interface: Interface, rate: &Rate) -> Result
     }
     let gap = |why: &str| Diagnostic::gap(s.line, why);
     let z = out.objective.ok_or_else(|| gap("missing objective"))?;
-    let proof = Certificate::new(p, s.maximize, z)
+    let certificate = if interface == Interface::Clarabel {
+        Certificate::scaled
+    } else {
+        Certificate::new
+    };
+    let proof = certificate(p, s.maximize, z)
         .ok_or_else(|| gap("cannot reconstruct optimality certificate"))?;
     let confirmed = if p.cols.iter().any(|v| v.integer) {
         proof.mip(
