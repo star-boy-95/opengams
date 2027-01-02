@@ -3,60 +3,95 @@
 use super::{Labels, Problem, Solution, Solve, written};
 use serde_json::{Value, json};
 
-fn diagnostics(problem: &Problem, x: &[f64]) -> Option<(usize, f64)> {
-    if x.is_empty() || x.len() != problem.cols.len() || !x.iter().all(|v| v.is_finite()) {
-        return None;
+/// Compute primal violation count, maximum residual, and (when `want_gap`)
+/// the largest equation gap in a single pass over all rows.
+fn diagnostics_and_gap(
+    problem: &Problem,
+    x: &[f64],
+    labels: &Labels,
+    want_gap: bool,
+) -> (Option<(usize, f64)>, Option<Value>) {
+    if x.is_empty() || x.len() != problem.cols.len() {
+        return (None, None);
     }
+    let all_finite = x.iter().all(|v| v.is_finite());
     let mut count = 0usize;
     let mut maximum = 0f64;
-    for (col, &v) in problem.cols.iter().zip(x) {
-        let diff = (col.lo - v).max(v - col.up);
-        count += usize::from(diff > 1e-6);
-        maximum = maximum.max(diff);
+    if all_finite {
+        for (col, &v) in problem.cols.iter().zip(x) {
+            let diff = (col.lo - v).max(v - col.up);
+            count += usize::from(diff > 1e-6);
+            maximum = maximum.max(diff);
+        }
     }
+    let mut worst: (f64, Option<&crate::generate::Row>) = (1e-6, None);
+    let mut gap_ok = want_gap;
     for row in &problem.rows {
+        let Some(at) = row.evaluate(x) else {
+            return (None, None);
+        };
+        let raw = at.value;
         let gap = |v: f64| match row.sense {
             "e" => v.abs(),
             "l" => v,
             "g" => -v,
             _ => 0.,
         };
-        let at = row.evaluate(x)?;
-        let raw = at.value;
-        let accurate = row.accurate(x, &at);
-        count += usize::from(gap(raw) > 1e-6);
-        maximum = maximum.max(gap(accurate));
-    }
-    Some((count, maximum))
-}
-
-/// The equation that the point misses most, without bounds.
-fn equation_gap(problem: &Problem, x: &[f64], labels: &Labels) -> Option<Value> {
-    if x.is_empty() || x.len() != problem.cols.len() {
-        return None;
-    }
-    let mut worst = (1e-6, None);
-    for row in &problem.rows {
-        let at = row.evaluate(x)?;
-        let value = row.accurate(x, &at);
-        if !value.is_finite() {
-            return None;
-        }
-        let gap = match row.sense {
-            "e" => value.abs(),
-            "l" => value,
-            "g" => -value,
-            _ => 0.,
+        let accurate = if row.sense == "n" {
+            raw
+        } else {
+            let g_raw = gap(raw);
+            let mut need_accurate = g_raw > maximum || (gap_ok && g_raw > worst.0);
+            #[cfg(feature = "native")]
+            if !need_accurate {
+                need_accurate = match crate::mcp::gradient::value_enclosure(&row.expression, x) {
+                    Some([lo, hi]) => {
+                        let g_hi = match row.sense {
+                            "e" => hi.max(-lo),
+                            "l" => hi,
+                            "g" => -lo,
+                            _ => 0.,
+                        };
+                        let upper = if lo == 0. && hi == 0. {
+                            0.
+                        } else {
+                            g_hi.next_up()
+                        };
+                        upper > maximum || (gap_ok && upper > worst.0)
+                    }
+                    None => true,
+                };
+            }
+            if need_accurate {
+                row.accurate(x, &at)
+            } else {
+                raw
+            }
         };
-        if gap > worst.0 {
-            worst = (gap, Some(row));
+        if all_finite {
+            count += usize::from(gap(raw) > 1e-6);
+            maximum = maximum.max(gap(accurate));
+        }
+        if gap_ok {
+            if !accurate.is_finite() {
+                gap_ok = false;
+            } else {
+                let g = gap(accurate);
+                if g > worst.0 {
+                    worst = (g, Some(row));
+                }
+            }
         }
     }
-    let row = worst.1?;
-    Some(json!([
-        worst.0,
-        crate::generate::full(labels, &row.name, &row.key)
-    ]))
+    let stats = all_finite.then_some((count, maximum));
+    let eq_gap = gap_ok.then_some(worst).and_then(|(g, row)| {
+        let row = row?;
+        Some(json!([
+            g,
+            crate::generate::full(labels, &row.name, &row.key)
+        ]))
+    });
+    (stats, eq_gap)
 }
 
 /// The year that the model belongs to, from the labels of its rows and columns.
@@ -102,15 +137,18 @@ impl Solution {
     pub(super) fn report(&self, s: &Solve, p: &Problem, labels: &Labels, elapsed: f64) -> Value {
         let year = year(p, labels);
         let feasible = matches!(self.model_status, 1 | 2 | 8 | 16) && !self.primal.is_empty();
-        let stats = {
+        let (stats, eq_gap) = {
             #[cfg(feature = "native")]
             if s.kind == "mcp" && !self.primal.is_empty() {
-                crate::mcp::certificate::failures(p, &self.primal).map(|v| (v.count, v.worst))
+                (
+                    crate::mcp::certificate::failures(p, &self.primal).map(|v| (v.count, v.worst)),
+                    None,
+                )
             } else {
-                diagnostics(p, &self.primal)
+                diagnostics_and_gap(p, &self.primal, labels, s.kind != "mcp")
             }
             #[cfg(not(feature = "native"))]
-            diagnostics(p, &self.primal)
+            diagnostics_and_gap(p, &self.primal, labels, s.kind != "mcp")
         };
         let mut report = json!({
             "model_name":s.name,"problem_type":s.kind.to_ascii_uppercase(),"year":year,
@@ -121,9 +159,7 @@ impl Solution {
             "iterations":self.iterations,"solve_time":elapsed,
             "objective_value":self.objective,"max_residual":stats.map(|v|v.1)
         });
-        if s.kind != "mcp"
-            && let Some(gap) = equation_gap(p, &self.primal, labels)
-        {
+        if let Some(gap) = eq_gap {
             report["equation_gap"] = gap;
         }
         let redefined = self.redefined(&s.kind, p);

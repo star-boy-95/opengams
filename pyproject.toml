@@ -40,7 +40,7 @@ classifiers = [
     "Topic :: Scientific/Engineering :: Mathematics",
 ]
 # Computers without a built engine get a wheel that only says so (packages/opengams-fast/without_engine.py).
-dependencies = ["opengams-fast==0.8.0"]
+dependencies = ["opengams-fast==0.8.1"]
 
 [project.urls]
 Homepage = "https://github.com/star-boy-95/opengams"
@@ -50,7 +50,7 @@ Changelog = "https://github.com/star-boy-95/opengams/blob/main/CHANGELOG.md"
 Documentation = "https://github.com/star-boy-95/opengams/blob/main/docs/FEATURE_SUPPORT.md"
 
 [project.optional-dependencies]
-fast = ["opengams-fast==0.8.0"]
+fast = ["opengams-fast==0.8.1"]
 solvers = [
     "scipy>=1.11",
     "highspy>=1.7",

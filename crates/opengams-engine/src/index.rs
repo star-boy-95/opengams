@@ -278,6 +278,14 @@ impl Domain {
         if let Some(Some(join)) = &mut walk.join {
             return join.walk(rt, env, visit);
         }
+        if self.axes.is_empty() && self.implied.is_empty() {
+            if self.filters.is_empty()
+                || every(rt, self.filters.iter(), |&cond| rt.domain_guard(cond, env))?
+            {
+                visit(env)?;
+            }
+            return Ok(());
+        }
         let mut frame = env.clone();
         let mut size = 1_usize;
         for name in &self.axes {

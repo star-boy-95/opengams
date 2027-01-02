@@ -282,4 +282,67 @@ mod tests {
             }
         }
     }
+
+    /// The model has to be solved to this local optimum.
+    fn optimum(source: &str, objective: f64) {
+        let Some(out) = solve(source) else { return };
+        assert_eq!(out["model_status"], 2, "{source}: {out}");
+        assert_eq!(out["solve_status"], 1, "{source}: {out}");
+        let found = out["objective"].as_f64().unwrap();
+        assert!((found / objective - 1.).abs() < 1e-8, "{source}: {found}");
+    }
+
+    #[test]
+    fn a_row_in_large_units_does_not_hide_the_optimum() {
+        optimum(
+            "variables z,x,y; equations o,c; x.lo=0.001; y.lo=0.001; x.l=2; y.l=1;
+             o.. z=e=1/x+y; c.. 5e8*(sqr(x)+y)=e=11.5e8;
+             model m/all/; solve m using nlp min z;",
+            0.66052386374,
+        );
+    }
+
+    #[test]
+    fn a_row_in_large_units_leaves_the_optimum_within_the_iteration_limit() {
+        for limit in [15, 20, 21] {
+            optimum(
+                &format!(
+                    "option iterlim={limit}; variables z,x,y; equations o,c;
+                     x.lo=0.001; y.lo=0.001; x.l=1; y.l=1;
+                     o.. z=e=sqr(x-1)+y; c.. 1e10*(x*y)=e=1.7e10;
+                     model m/all/; solve m using nlp min z;"
+                ),
+                1.37358160365,
+            );
+        }
+    }
+
+    #[test]
+    fn an_objective_and_a_row_in_large_units_keep_the_optimum() {
+        optimum(
+            "variables z,x,y; equations o,c; x.lo=0.001; y.lo=0.001; x.l=0.5; y.l=2;
+             o.. z=e=7e7*(x+sqr(y-1)); c.. 2e8*(sqr(x)+y)=e=4.1*2e8;
+             model m/all/; solve m using nlp min z;",
+            121802530.64,
+        );
+    }
+
+    /// With each level counted by the nearest power of two instead of its
+    /// size, the search for this economy runs into its time limit.
+    #[test]
+    fn levels_counted_by_their_size_lead_to_the_solution() {
+        let Some(out) = solve(
+            "set s /1*6/; alias(s,r); parameters a(s,r),k(s); option seed=7674;
+             a(s,r)=round(uniform(0,0.3)/card(s),3); k(s)=1e9*uniformint(20,90);
+             variables x(s),p(s),y; x.l(s)=k(s)*0.3; p.l(s)=4; p.lo(s)=1e-3;
+             y.l=10*1e9; equations q(s),m(s),i; q(s).. x(s) =e= k(s)*p(s)**0.5;
+             m(s).. x(s) =e= sum(r,a(s,r)*x(r))+y/(card(s)*p(s));
+             i.. y =e= 0.5*sum(s,p(s)*x(s))+10*1e9; model c /all/; c.reslim=20;
+             solve c using cns;",
+        ) else {
+            return;
+        };
+        assert_eq!(out["model_status"], 16, "{out}");
+        assert_eq!(out["solve_status"], 1, "{out}");
+    }
 }

@@ -166,13 +166,34 @@ fn enclosed(row: &Row, x: &[f64]) -> Option<BTreeMap<usize, Option<f64>>> {
     Some(slopes.collect())
 }
 
-/// Sound outward value enclosure and written slopes for purely IEEE-754
-/// algebraic expressions (`+`, `-`, `*`, `/`, `sqr`, `sqrt`, `abs`, `min`, `max`).
-pub(crate) fn algebraic_enclosure(
-    row: &Row,
-    x: &[f64],
-) -> Option<([f64; 2], BTreeMap<usize, f64>)> {
-    certain::algebraic(&row.expression, x)
+/// Sound outward value-only enclosure for pure-IEEE-754 algebraic + proved
+/// range-reduced `pow`/`exp`/`log` expressions. It stands in for the exact
+/// range, and so there has to be one: none without MPFR, and not always with
+/// the library of the browser, which refuses extreme exponents.
+pub(crate) fn value_enclosure(ops: &[Step], x: &[f64]) -> Option<[f64; 2]> {
+    if cfg!(target_family = "wasm") || !opengams_native::precise::available() {
+        return None;
+    }
+    certain::value_only(ops, x)
+}
+
+/// What binary64 alone proves about a row of correctly rounded operations:
+/// its range and every slope as written. None if a single slope is uncertain.
+/// Those of the solver, which `slopes` falls back to, are no proof.
+pub(crate) fn algebraic(row: &Row, x: &[f64]) -> Option<([f64; 2], Slopes)> {
+    let inexact = |op: &Step| matches!(op, Step::Binary(Op::Pow) | Step::Function("exp" | "log"));
+    if row.expression.iter().any(inexact) {
+        return None;
+    }
+    let range = certain::value_only(&row.expression, x)?;
+    let terms = certain::slopes(&row.expression, x)?;
+    Some((
+        range,
+        Slopes {
+            terms,
+            ..Slopes::default()
+        },
+    ))
 }
 
 /// Every slope of the row as written, for a search that needs them all.

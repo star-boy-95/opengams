@@ -195,6 +195,22 @@ impl Env {
     pub fn get(&self, name: &str) -> Option<&Key> {
         self.find(name).map(|b| &b.key)
     }
+    #[inline]
+    pub(crate) fn get_cached(&self, name: &str, hint: &std::cell::Cell<usize>) -> Option<&Key> {
+        let idx = hint.get();
+        if let Some(b) = self.0.get(idx)
+            && same(&b.name, name)
+        {
+            return Some(&b.key);
+        }
+        for (i, b) in self.0.iter().enumerate() {
+            if same(&b.name, name) {
+                hint.set(i);
+                return Some(&b.key);
+            }
+        }
+        None
+    }
     pub fn get_mut(&mut self, name: &str) -> Option<&mut Key> {
         self.0
             .iter_mut()

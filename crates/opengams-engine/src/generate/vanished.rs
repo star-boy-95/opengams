@@ -69,7 +69,7 @@ impl Builder<'_> {
         }
         for var in self.p.cols.drain(columns..) {
             if let Some(&vid) = self.var_ids.get(&var.name) {
-                self.var_lookup[vid].remove(&var.key);
+                self.var_lookup[vid].remove(var.key.as_slice());
             }
             self.vanished.columns.push(var);
         }
@@ -130,14 +130,14 @@ impl Builder<'_> {
         for var in columns {
             let vid = self.var_id(&var.name);
             let keys = &mut self.var_lookup[vid];
-            let index = if let Some(&j) = keys.get(&var.key) {
+            let index = if let Some(&j) = keys.get(var.key.as_slice()) {
                 j
             } else {
                 let j = self.p.cols.len();
                 if j >= 2_000_000 {
                     return Err(Diagnostic::gap(line, "original column count limit"));
                 }
-                keys.insert(var.key.clone(), j);
+                keys.insert(crate::store::InlineKey::from_slice(&var.key), j);
                 self.p.cols.push(var);
                 j
             };

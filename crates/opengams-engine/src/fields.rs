@@ -9,9 +9,12 @@ use crate::ast::*;
 use crate::error::{Diagnostic, Result};
 use crate::index::Domain;
 use crate::runtime::{Env, Runtime};
-use crate::store::table;
+use crate::store::{FastMap, InlineKey, table};
 use serde_json::{Value, json};
+use std::cell::OnceCell;
 use std::collections::{BTreeMap, BTreeSet};
+
+const FAST_FIELD_THRESHOLD: usize = 16;
 
 pub const LEVEL: usize = 0;
 pub const MARGINAL: usize = 1;
@@ -28,6 +31,7 @@ pub struct Fields {
     pub base: [f64; 5],
     pub defaults: [f64; 5],
     pub values: [BTreeMap<Key, f64>; 5],
+    fast: [OnceCell<FastMap<f64>>; 5],
     pub equation: bool,
     pub scalar: bool,
     pub declared_domain: bool,
@@ -118,6 +122,7 @@ impl Fields {
             fixed_version: 0,
             field_value_version: [0; 5],
             field_structure_version: [0; 5],
+            fast: Default::default(),
             values,
         };
         out.set_type(kind);
@@ -158,6 +163,7 @@ impl Fields {
             base: [0.0, 0.0, 0.0, 0.0, 1.0],
             defaults: [0.0, 0.0, 0.0, 0.0, 1.0],
             values: Default::default(),
+            fast: Default::default(),
             equation: item.kind == SymbolKind::Eq,
             scalar: false,
             declared_domain: !item.domain.is_empty(),
@@ -223,11 +229,41 @@ impl Fields {
             _ => return Ok(None),
         }))
     }
+    #[inline]
     pub fn get(&self, field: usize, key: &[Label]) -> f64 {
+        if self.values[field].is_empty() {
+            return self.defaults[field];
+        }
+        if self.values[field].len() >= FAST_FIELD_THRESHOLD {
+            let map = self.fast[field].get_or_init(|| {
+                let mut m =
+                    FastMap::with_capacity_and_hasher(self.values[field].len(), Default::default());
+                for (k, &v) in &self.values[field] {
+                    m.insert(InlineKey::from_slice(k), v);
+                }
+                m
+            });
+            return map.get(key).copied().unwrap_or(self.defaults[field]);
+        }
         self.values[field]
             .get(key)
             .copied()
             .unwrap_or(self.defaults[field])
+    }
+    #[inline]
+    pub(crate) fn contains_key(&self, field: usize, key: &[Label]) -> bool {
+        if self.values[field].len() >= FAST_FIELD_THRESHOLD {
+            let map = self.fast[field].get_or_init(|| {
+                let mut m =
+                    FastMap::with_capacity_and_hasher(self.values[field].len(), Default::default());
+                for (k, &v) in &self.values[field] {
+                    m.insert(InlineKey::from_slice(k), v);
+                }
+                m
+            });
+            return map.contains_key(key);
+        }
+        self.values[field].contains_key(key)
     }
     pub fn bounds(&self, key: &[Label]) -> (f64, f64) {
         let lo = self.get(LOWER, key);
@@ -241,11 +277,13 @@ impl Fields {
     pub(crate) fn bump_all_structure(&mut self) {
         self.fixed_version = self.fixed_version.wrapping_add(1);
         for n in 0..5 {
+            self.fast[n].take();
             self.field_value_version[n] = self.field_value_version[n].wrapping_add(1);
             self.field_structure_version[n] = self.field_structure_version[n].wrapping_add(1);
         }
     }
     pub(crate) fn bump_field_structure(&mut self, field: usize) {
+        self.fast[field].take();
         if matches!(field, LOWER | UPPER | SCALE) {
             self.fixed_version = self.fixed_version.wrapping_add(1);
         }
@@ -289,9 +327,15 @@ impl Fields {
         };
         let default = self.defaults[field];
         let old_val = if x.to_bits() == default.to_bits() {
+            if let Some(map) = self.fast[field].get_mut() {
+                map.remove(key.as_slice());
+            }
             self.values[field].remove(&key).unwrap_or(default)
         } else {
             self.nonfinite[field] |= !x.is_finite();
+            if let Some(map) = self.fast[field].get_mut() {
+                map.insert(InlineKey::from_slice(&key), x);
+            }
             self.values[field].insert(key, x).unwrap_or(default)
         };
         self.note_write_known(field, old_val, x, needs_fixed, other_val);
@@ -307,6 +351,9 @@ impl Fields {
         };
         let default = self.defaults[field];
         self.nonfinite[field] |= !x.is_finite();
+        if let Some(map) = self.fast[field].get_mut() {
+            map.insert(InlineKey::from_slice(&key), x);
+        }
         let old_val = self.values[field].insert(key, x).unwrap_or(default);
         self.note_write_known(field, old_val, x, needs_fixed, other_val);
     }
@@ -462,6 +509,16 @@ impl Runtime<'_> {
         which: Option<usize>,
         k: &Key,
     ) -> Result<f64> {
+        if !r.attr.is_empty()
+            && !self.has_pending_grid.get()
+            && let Some(n) = which
+        {
+            return Ok(match n {
+                LOWER => f.bounds(k).0,
+                UPPER => f.bounds(k).1,
+                n => f.get(n, k),
+            });
+        }
         let name = &r.name;
         if r.attr.is_empty()
             && let Some(levels) = &*self.levels.borrow()
@@ -558,7 +615,7 @@ impl Runtime<'_> {
             if let Some(n) = sparse
                 && v.to_bits() == f.defaults[n].to_bits()
                 && !v.is_nan()
-                && !f.values[n].contains_key(&k)
+                && !f.contains_key(n, &k)
             {
                 return Ok(());
             }
@@ -691,5 +748,36 @@ mod tests {
             let message = v["error"]["message"].as_str().unwrap_or_default();
             assert!(message.contains("Use .prior"), "{source}: {v}");
         }
+    }
+    #[test]
+    fn fast_field_index_tracks_writes_eps_reset_and_clear() {
+        use super::{Fields, LEVEL, LOWER};
+        let mut f = Fields::resume(
+            false,
+            "positive",
+            [0.0, 0.0, 0.0, f64::INFINITY, 1.0],
+            Default::default(),
+            None,
+            &|_| Ok(vec![]),
+        )
+        .unwrap();
+        for i in 0..24u32 {
+            f.write(LEVEL, vec![i], f64::from(i + 1));
+        }
+        assert_eq!(f.get(LEVEL, &[5]), 6.0);
+        assert!(f.contains_key(LEVEL, &[5]));
+        // EPS (-0.0) stays distinct from default 0.0; resetting to 0.0 removes it.
+        f.write(LEVEL, vec![5], -0.0);
+        assert_eq!(f.get(LEVEL, &[5]).to_bits(), (-0.0_f64).to_bits());
+        assert!(f.contains_key(LEVEL, &[5]));
+        f.write(LEVEL, vec![5], 0.0);
+        assert!(!f.contains_key(LEVEL, &[5]));
+        assert_eq!(f.get(LEVEL, &[5]), 0.0);
+        f.keep(LOWER, vec![7], 2.5);
+        assert_eq!(f.bounds(&[7]).0, 2.5);
+        f.reset(LOWER, &vec![7]);
+        assert_eq!(f.bounds(&[7]).0, 0.0);
+        f.clear(LEVEL);
+        assert_eq!(f.get(LEVEL, &[1]), 0.0);
     }
 }

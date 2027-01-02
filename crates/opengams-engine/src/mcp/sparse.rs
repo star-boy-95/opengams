@@ -3,23 +3,37 @@
 use super::{Budget, Stop};
 pub(crate) mod dominant;
 mod members;
+pub(crate) mod qdldl;
 use members::Members;
-use std::collections::BTreeMap;
 
 pub(crate) type Row = Vec<(usize, f64)>;
 
 pub(super) use crate::arithmetic::compensated as sum;
 
+fn insert_len(lengths: &mut Vec<Members>, min_len: &mut usize, len: usize, row: usize) {
+    if len >= lengths.len() {
+        lengths.resize_with(len + 1, Members::default);
+    }
+    lengths[len].insert(row);
+    if len < *min_len {
+        *min_len = len;
+    }
+}
+
 fn choose(
     rows: &[Row],
     columns: &[Members],
-    lengths: &BTreeMap<usize, Members>,
+    lengths: &[Members],
+    min_len: &mut usize,
 ) -> Option<(usize, usize)> {
+    while *min_len < lengths.len() && lengths[*min_len].len() == 0 {
+        *min_len += 1;
+    }
     // Markowitz fill estimate over up to six short rows. Reject small
     // pivots relative to the row norm before comparing prospective fill.
     let mut best = None;
-    for i in lengths
-        .values()
+    for i in lengths[*min_len..]
+        .iter()
         .filter(|s| s.len() > 0)
         .take(3)
         .flat_map(Members::iter)
@@ -57,9 +71,10 @@ pub(crate) struct Factors(Vec<Pivot>);
 pub(crate) fn factor(mut rows: Vec<Row>, budget: &Budget) -> Result<Option<Factors>, Stop> {
     let n = rows.len();
     let mut columns = vec![Members::default(); n];
-    let mut lengths = BTreeMap::<usize, Members>::new();
+    let mut lengths: Vec<Members> = Vec::new();
+    let mut min_len = usize::MAX;
     for (i, row) in rows.iter().enumerate() {
-        lengths.entry(row.len()).or_default().insert(i);
+        insert_len(&mut lengths, &mut min_len, row.len(), i);
         for &(j, v) in row {
             if j >= n || !v.is_finite() || !columns[j].insert(i) {
                 return Ok(None);
@@ -72,11 +87,11 @@ pub(crate) fn factor(mut rows: Vec<Row>, budget: &Budget) -> Result<Option<Facto
         if step % 64 == 0 {
             budget.time()?;
         }
-        let Some((i, col)) = choose(&rows, &columns, &lengths) else {
+        let Some((i, col)) = choose(&rows, &columns, &lengths, &mut min_len) else {
             return Ok(None);
         };
         let row = std::mem::take(&mut rows[i]);
-        lengths.entry(row.len()).or_default().remove(i);
+        lengths[row.len()].remove(i);
         let mut pivot = 0.;
         for &(j, a) in &row {
             columns[j].remove(i);
@@ -88,31 +103,33 @@ pub(crate) fn factor(mut rows: Vec<Row>, budget: &Budget) -> Result<Option<Facto
         let mut below = Vec::with_capacity(targets.len());
         for k in targets.iter() {
             let other = &mut rows[k];
-            lengths.entry(other.len()).or_default().remove(k);
+            lengths[other.len()].remove(k);
             let Some(at) = other.iter().position(|&(j, _)| j == col) else {
                 return Ok(None);
             };
             let factor = other.remove(at).1 / pivot;
-            for (p, &(j, _)) in other.iter().enumerate() {
-                position[j] = p;
-            }
-            for &(j, a) in &row {
-                if j == col {
-                    continue;
+            if row.len() > 1 {
+                for (p, &(j, _)) in other.iter().enumerate() {
+                    position[j] = p;
                 }
-                let p = position[j];
-                if p != usize::MAX {
-                    other[p].1 -= factor * a;
-                } else {
-                    other.push((j, -factor * a));
-                    columns[j].insert(k);
+                for &(j, a) in &row {
+                    if j == col {
+                        continue;
+                    }
+                    let p = position[j];
+                    if p != usize::MAX {
+                        other[p].1 -= factor * a;
+                    } else {
+                        other.push((j, -factor * a));
+                        columns[j].insert(k);
+                    }
+                }
+                for &(j, _) in other.iter() {
+                    position[j] = usize::MAX;
                 }
             }
             below.push((k, factor));
-            lengths.entry(other.len()).or_default().insert(k);
-            for &(j, _) in other.iter() {
-                position[j] = usize::MAX;
-            }
+            insert_len(&mut lengths, &mut min_len, other.len(), k);
         }
         done.push(Pivot {
             row: i,
