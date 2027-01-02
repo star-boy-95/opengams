@@ -51,7 +51,10 @@ OpenGAMS's non-negotiable invariant is **zero silent wrong answers**: `1 Optimal
 - **Out of scope for `0.8.1`:** No new workspace crate, no new linear algebra dependencies, no solver replacement, no deletion of `exact.rs` or `drifted.rs`.
 - **Release gate:** Zero false claims across the corpus and counterexamples, every lost `2/1` reviewed by hand, and Ghana MANAGE 4/4 clean.
 
-### Phase 2 (`v0.8.2`): Reversible Scaling & Presolve Extraction
+### Phase 2 (postponed): Reversible Scaling & Presolve Extraction
+
+> **State on 1 January 2027:** a first version ([#220](https://github.com/star-boy-95/opengams/pull/220)) was not taken over. Presolve confirmed points that are no minimum, and scaling lost right optima that 0.8.0 finds. Only its tests stay. A new attempt needs a clear measured benefit.
+
 - Extract `auglag/objective.rs` (structural objective chain elimination for GAMS's `z =e= f(x)` form + **bounded** radix-2 objective scale), `auglag/units.rs` (radix-2 variable units), and `exact.rs::balance` (12 symmetric Ruiz passes) into clean, reversible transforms.
 - Add structurally proven affine report peeling (free variables only — never bounded report variables, multi-root singletons, or MCP pairs) and exact invariant-subspace pinning (proven across objective, constraints, bounds, and branches).
 - Separate search from certification inside `exact.rs` and retire legacy heuristics one at a time. Retain `drifted.rs` and `between.rs` until all of their own regression tests pass without them.
