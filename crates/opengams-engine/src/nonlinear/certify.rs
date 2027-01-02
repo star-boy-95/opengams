@@ -521,10 +521,12 @@ fn feasible_beside(p: &Problem, x: &[f64], late: &impl Fn(usize) -> bool) -> boo
             else {
                 return false;
             };
+            // Only what can move limits how closely the step can meet the row.
             let peak = slopes
                 .gradient
                 .iter()
-                .fold(r.rhs.abs(), |a, (&j, &g)| a.max((g * y[j]).abs()));
+                .filter(|(j, _)| p.cols[**j].lo != p.cols[**j].up)
+                .fold(0.0f64, |a, (&j, &g)| a.max((g * y[j]).abs()));
             let over = match r.sense {
                 "l" => hi,
                 "g" => -lo,
@@ -533,8 +535,8 @@ fn feasible_beside(p: &Problem, x: &[f64], late: &impl Fn(usize) -> bool) -> boo
             if !over.is_finite() || !peak.is_finite() {
                 return false;
             }
-            // Far below the spacing of the floats, and below what any row may miss.
-            let enough = (1e-4 * f64::EPSILON * peak).min(1e-3 * TOL);
+            // What a sum of two floats leaves, and below what any row may miss.
+            let enough = (64. * f64::EPSILON * f64::EPSILON * peak).min(1e-3 * TOL);
             if over > enough {
                 most = most.max(over / enough);
                 joined |= !*closing;
@@ -4796,6 +4798,28 @@ mod tests {
                 "{rows}: {found:?}"
             );
             assert!(!feasible_beside(&p, &w, &|_| false), "{rows}");
+        }
+        // Terms of fixed columns cancel. They are no reason to let the rest miss more.
+        for (gap, level, right) in [
+            (1e-11, 0., false),
+            (1e-13, 0., false),
+            (1e-13, 0.5, false),
+            (1e-20, 0., false),
+            (0., 0., true),
+        ] {
+            let (p, _) = generated(&format!(
+                "variables x, y, z; equations o, a, b; y.fx = 1; o.. z =e= sqr(x);
+                 a.. 1e9*y - 1e9 + 0.000001*(x - {level}) =l= 0;
+                 b.. 1e9*y - 1e9 + 0.000001*(x - {level}) =g= {gap:e};"
+            ));
+            let mut v = vec![0.; p.cols.len()];
+            (v[at(&p, "x")], v[at(&p, "y")]) = (level, 1.);
+            v[at(&p, "z")] = level * level;
+            assert_eq!(
+                feasible_beside(&p, &v, &|_| false),
+                right,
+                "{gap:e} {level}"
+            );
         }
         // A repair that changes the objective by more than 1e-6 is none.
         let (p, s) = generated(

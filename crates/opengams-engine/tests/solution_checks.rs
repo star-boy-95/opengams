@@ -427,6 +427,18 @@ fn small_contradictions_and_small_prices_keep_their_status() {
          a.. 0.001*(u - v - x) =l= 0; b.. u - v - x - 2.25389971159494e-6 =g= 0;
          model m /all/; solve m using qcp min z;";
     assert_eq!(status("ipopt", source), 6, "{source}");
+    // A contradiction below the rounding of fixed terms that cancel. The solver stops
+    // just short of the optimum, and nothing that holds all rows lies beside.
+    for gap in ["1e-11", "1e-13"] {
+        let source = format!(
+            "set g /1*5/; variables q(g), x, y, z; equations o, need, a, b;
+             q.lo(g) = 10; q.up(g) = 50 + 10*ord(g); x.lo = -1; x.up = 1; y.fx = 1;
+             o.. z =e= sum(g, (1 + 0.5*ord(g))*sqr(q(g)) + 20*q(g)); need.. sum(g, q(g)) =g= 400;
+             a.. 1e9*y - 1e9 + 0.000001*x =l= 0; b.. 1e9*y - 1e9 + 0.000001*x =g= {gap};
+             model m /all/; solve m using qcp min z;"
+        );
+        assert_ne!(status("ipopt", &source), 2, "{source}");
+    }
     // A price far below the largest one still holds its column.
     for (solvers, source) in [
         (
