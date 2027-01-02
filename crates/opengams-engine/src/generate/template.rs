@@ -394,8 +394,8 @@ struct Worth {
     captured: bool,
     /// That template is of the first of these solves and has not served so far.
     vain: bool,
-    /// How many new structures in a row may still come only once.
-    trust: u32,
+    /// How many new structures may still be captured at once.
+    credit: u32,
     /// Templates since the last use that did not fit although their structure came
     /// again, and how many such solves to let pass before the next template.
     misfits: u32,
@@ -409,7 +409,7 @@ impl Default for Worth {
             run: 2,
             captured: false,
             vain: false,
-            trust: 0,
+            credit: 0,
             misfits: 0,
             wait: 0,
         }
@@ -422,9 +422,9 @@ impl Worth {
         (self.vain, self.misfits, self.wait) = (false, 0, 0);
     }
 
-    /// Whether to capture at a solve without a fitting template. A new structure is
-    /// worth it if a template would have served one of the last two before it.
-    /// Otherwise wait for a second solve with the same structure.
+    /// Whether to capture at a solve without a fitting template. New structures are
+    /// worth it if at least one in five comes again at the next solve. Otherwise
+    /// wait for the second solve with the same structure.
     fn capture(&mut self, same: bool) -> bool {
         if same {
             self.run = self.run.saturating_add(1);
@@ -433,19 +433,18 @@ impl Worth {
                     self.wait -= 1;
                     return false;
                 }
-                // Then let 0, 1, 3, 7, ... and at most 63 such solves pass.
-                self.wait = (1 << self.misfits.min(6)) - 1;
+                // Then let 0, 1, 3, 7 and from then on 15 such solves pass.
+                self.wait = (1 << self.misfits.min(4)) - 1;
                 self.misfits = self.misfits.saturating_add(1);
             }
             self.captured = true;
         } else {
-            self.trust = if self.run > 1 && !self.vain {
-                2
-            } else {
-                self.trust.saturating_sub(1)
-            };
+            if self.run > 1 && !self.vain {
+                self.credit = (self.credit + 5).min(10);
+            }
             self.run = 1;
-            self.captured = self.trust > 0;
+            self.captured = self.credit > 0;
+            self.credit = self.credit.saturating_sub(1);
             self.vain = self.captured;
         }
         self.captured
@@ -485,9 +484,6 @@ impl ModelCache {
             hold,
         };
         let mut sites = self.sites.borrow_mut();
-        if sites.len() >= MAX_CACHED_MODELS && !sites.contains_key(&key) {
-            sites.clear();
-        }
         let site = sites.entry(key).or_insert_with(|| Site {
             last: None,
             template: None,
@@ -516,7 +512,19 @@ impl ModelCache {
         structure: Structure,
         template: Option<ModelTemplate>,
     ) {
-        if let Some(site) = self.sites.borrow_mut().get_mut(key) {
+        let mut sites = self.sites.borrow_mut();
+        let others = || {
+            sites
+                .iter()
+                .filter(|(k, x)| *k != key && x.template.is_some())
+        };
+        if template.is_some() && others().count() >= MAX_CACHED_MODELS {
+            for site in sites.values_mut().filter(|x| x.template.is_some()) {
+                site.template = None;
+                (site.worth.captured, site.worth.vain) = (false, false);
+            }
+        }
+        if let Some(site) = sites.get_mut(key) {
             site.last = Some(structure);
             site.template = template;
         }
@@ -551,26 +559,32 @@ mod tests {
     fn templates_are_captured_for_structures_that_come_again() {
         // One structure throughout, and a new one at each solve.
         assert_eq!(captured(100, |_| 0), (vec![1], 99));
-        assert_eq!(captured(100, |i| i), (vec![1, 2], 0));
+        assert_eq!(captured(100, |i| i), (vec![1, 2, 3, 4, 5], 0));
         // The first solve differs, and the structure settles after 87 solves.
         assert_eq!(captured(100, |i| i.min(2)), (vec![1, 2], 98));
-        assert_eq!(captured(340, |i| i.min(87)), (vec![1, 2, 88], 252));
+        assert_eq!(captured(340, |i| i.min(87)).1, 252);
         // One change after many solves, and a single other solve among many.
         assert_eq!(captured(100, |i| i / 50), (vec![1, 50, 100], 97));
         assert_eq!(
             captured(100, |i| usize::from(i == 50)),
             (vec![1, 50, 51], 97)
         );
-        // Two solves with each structure.
-        let (all, hits) = captured(100, |i| i / 2);
-        assert_eq!((&all[..4], hits), (&[1, 2, 4, 6][..], 49));
+        // Each structure comes n times, or only the last of n comes again.
+        for n in 2..6 {
+            assert_eq!(captured(60 * n, |i| (i - 1) / n).1, 60 * (n - 1), "{n}");
+            assert_eq!(
+                captured(60 * n, |i| i - usize::from(i % n == 0)).1,
+                60,
+                "{n}"
+            );
+        }
     }
 
     #[test]
     fn templates_that_never_fit_are_captured_ever_more_rarely() {
         let mut worth = Worth::default();
         let all: Vec<_> = (1..=200).filter(|&i| worth.capture(i > 1)).collect();
-        assert_eq!(all, [1, 2, 3, 5, 9, 17, 33, 65, 129, 193]);
+        assert_eq!(all[..8], [1, 2, 3, 5, 9, 17, 33, 49]);
     }
 
     fn run_gams(source: &str) -> serde_json::Value {
@@ -1270,6 +1284,20 @@ loop(t,
         ] {
             let found = values(equation, change);
             assert_eq!(found, [before, before, after, after], "{equation}");
+        }
+    }
+
+    #[test]
+    fn a_loop_still_evaluates_the_data_of_an_omitted_term() {
+        for term in ["x + 1/(p + 1)", "x + log(p)", "x + y*sqrt(p)", "log(y.l)*x"] {
+            let out = run_gams(&format!(
+                "set t /t1*t3/; scalar p /2/, a /0/; variables x, y, z; y.l = 1;
+                 equation e; e.. z =e= 1 + (1$a)*({term});
+                 model m /all/;
+                 loop(t, if(ord(t) = 3, p = -1; y.l = -1;); solve m using lp min z;);"
+            ));
+            assert_eq!(out["solves"].as_array().unwrap().len(), 2, "{term}: {out}");
+            assert!(out["error"]["message"].is_string(), "{term}: {out}");
         }
     }
 

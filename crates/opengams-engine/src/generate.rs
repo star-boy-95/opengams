@@ -17,7 +17,7 @@ use crate::algebra::{self, Affine, Reduction, Step};
 use crate::arithmetic::Op;
 use crate::ast::*;
 use crate::error::{Diagnostic, Result};
-use crate::fields::{LEVEL, SCALE};
+use crate::fields::{LEVEL, LOWER, SCALE};
 use crate::index::Domain;
 use crate::runtime::{Env, Runtime};
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -358,6 +358,9 @@ impl<'a> Builder<'a> {
                 .get(name)
                 .is_some_and(|all| all.contains_key(&owned));
             self.p.hold(name, &owned, lo);
+            if self.capture && self.checking_omitted {
+                self.var_fields_value_read.insert((name.to_owned(), LOWER));
+            }
             if self.template_ok && !self.checking_omitted {
                 if !lo.is_finite() {
                     self.template_ok = false;
@@ -617,6 +620,18 @@ impl<'a> Builder<'a> {
         env: &Env,
         op_pos: usize,
     ) -> Result<f64> {
+        if self.capture && self.checking_omitted {
+            // No slot holds this value, but another one may have no result.
+            if r.attr.is_empty() {
+                if !self.params_value_read.contains(&r.name) {
+                    self.params_value_read.insert(r.name.clone());
+                }
+            } else if let Some(vs) = rt.vars.get(&r.name)
+                && let Ok(Some(field)) = vs.which(&r.name, &r.attr, r.line)
+            {
+                self.var_fields_value_read.insert((r.name.clone(), field));
+            }
+        }
         let mut slot_source = None;
         let value = if let Some(read) = self.reads.get_mut(&id)
             && let Some(x) = read.value(rt, env)
@@ -1236,10 +1251,14 @@ impl<'a> Builder<'a> {
                     todo.push((args[1], frame, true));
                     todo.push((args[0], frame, in_cond));
                 }
+                // The number of records is a matter of the structure.
+                Expr::Call(name, args) if name == "card" => {
+                    todo.extend(args.iter().rev().map(|&a| (a, frame, false)));
+                }
                 // Their results enter the rows as numbers without a source.
                 Expr::Call(name, args)
                     if conditions::boolean(&node.expr)
-                        || matches!(name.as_str(), "ord" | "card" | "sameas" | "diag") =>
+                        || matches!(name.as_str(), "ord" | "sameas" | "diag") =>
                 {
                     todo.extend(args.iter().rev().map(|&a| (a, frame, true)));
                 }
