@@ -150,7 +150,7 @@ impl Certificate {
 /// The signed value that a proof has to reach for a claimed optimum or
 /// bound of a model with irrational coefficients.
 pub(crate) fn target(p: &Problem, maximize: bool, claim: &Solution) -> Option<Q> {
-    Certificate::at(p, maximize, claim.objective?, &claim.primal)?.target(claim)
+    Certificate::new(p, maximize, claim.objective?)?.target(claim)
 }
 
 /// The rows with operations outside ordinary affine arithmetic, such as a
@@ -317,7 +317,7 @@ pub(crate) fn confirms(p: &Problem, maximize: bool, out: &Solution) -> Option<()
     if changed.is_empty() {
         return Some(());
     }
-    let mut cert = Certificate::at(p, maximize, out.objective.unwrap_or(0.), &out.primal)?;
+    let mut cert = Certificate::new(p, maximize, out.objective.unwrap_or(0.))?;
     let mut prices = out.duals.clone();
     if prices.len() != p.rows.len() {
         prices = vec![0.; p.rows.len()];

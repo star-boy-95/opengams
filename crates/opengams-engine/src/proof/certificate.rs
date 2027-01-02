@@ -318,14 +318,42 @@ pub struct Certificate {
     /// How far a point within the feasibility tolerance may undercut the
     /// proven bound, relative to the size of the objective.
     excess: Q,
+    /// See `cost_unit`. None for the fixed unit of one.
+    unit: Option<f64>,
     small_problem: bool,
 }
+
+/// The largest coefficient of the objective per unit of its value, if one
+/// equation alone defines it, and at most one. An interior point is never
+/// exactly optimal, so a proof of it has to measure the gap in this unit.
+fn cost_unit(p: &Problem) -> Option<f64> {
+    let mut rows = p
+        .rows
+        .iter()
+        .filter(|row| row.sense != "n")
+        .filter_map(|r| {
+            let terms = &r.affine.as_ref()?.terms;
+            Some((r.sense, terms, terms.get(&0)?))
+        });
+    let (Some(("e", terms, own)), None) = (rows.next(), rows.next()) else {
+        return None;
+    };
+    let others = terms.iter().filter(|&(&j, _)| j != 0);
+    let unit = others.fold(0f64, |u, (_, a)| u.max((a / own).abs()));
+    (unit > 0.).then_some(unit.min(1.))
+}
+
 impl Certificate {
     pub fn new(p: &Problem, maximize: bool, objective: f64) -> Option<Self> {
-        Self::at(p, maximize, objective, &[])
+        Self::with_unit(p, maximize, objective, None)
     }
 
-    pub fn at(p: &Problem, maximize: bool, objective: f64, primal: &[f64]) -> Option<Self> {
+    /// The same with the gap in the unit of the costs.
+    pub(crate) fn scaled(p: &Problem, maximize: bool, objective: f64) -> Option<Self> {
+        Self::with_unit(p, maximize, objective, cost_unit(p))
+    }
+
+    fn with_unit(p: &Problem, maximize: bool, objective: f64, unit: Option<f64>) -> Option<Self> {
         let mut rows = Vec::with_capacity(p.rows.len());
         for row in &p.rows {
             if row.sense == "n" {
@@ -364,7 +392,7 @@ impl Certificate {
             }
             bounds.push(r);
         }
-        let (tolerance, excess) = Self::gaps(p, objective, primal)?;
+        let (tolerance, excess) = Self::gaps(p, objective, unit)?;
         Some(Self {
             rows,
             bounds,
@@ -372,30 +400,19 @@ impl Certificate {
             strict: strict_gap(p),
             tolerance,
             excess,
+            unit,
             small_problem: small_problem(p),
         })
     }
 
-    fn gaps(p: &Problem, objective: f64, primal: &[f64]) -> Option<(Q, Q)> {
+    fn gaps(p: &Problem, objective: f64, unit: Option<f64>) -> Option<(Q, Q)> {
         let mut offset = None;
         let mut obj_rows = 0;
-        let mut terms = 0.0_f64;
         for row in p.rows.iter().filter(|row| row.sense != "n") {
-            let affine = row.affine.as_ref()?;
-            if let Some(&coef) = affine.terms.get(&0) {
+            if let Some(coef) = row.affine.as_ref()?.terms.get(&0) {
                 obj_rows += 1;
                 if row.sense == "e" {
                     offset = Some(row.rhs / coef);
-                }
-                for (&j, &a) in &affine.terms {
-                    if j != 0
-                        && let Some(&x) = primal.get(j)
-                    {
-                        let term = (a / coef * x).abs();
-                        if term.is_finite() {
-                            terms = terms.max(term);
-                        }
-                    }
                 }
             }
         }
@@ -406,16 +423,16 @@ impl Certificate {
         } else {
             objective
         };
-        let unit = if obj_rows == 1 {
-            terms.max(adjusted.abs())
-        } else {
-            objective.abs()
-        }
-        .min(1.0);
-        let tol = (abs * unit)
-            .max(rel * objective.abs())
-            .min(1e-6 * adjusted.abs().max(unit));
-        let excess = 1e-6 * adjusted.abs().max(unit);
+        // Clarabel does not see the constant, which can hide large terms in
+        // a small value, and says nothing about the size of small costs.
+        let floor = unit.unwrap_or(1.0);
+        let size = unit.map_or(0.0, |_| adjusted.abs()).max(objective.abs());
+        let whole = if floor < 1.0 { 0.0 } else { objective.abs() };
+        let tol = (abs * floor)
+            .max(rel * size)
+            .min(1e-6 * adjusted.abs().max(floor));
+        let cost = objective - offset.unwrap_or(0.0);
+        let excess = 1e-6 * cost.abs().max(whole).max(floor);
         Some((rational(tol)?, rational(excess)?))
     }
 
@@ -708,45 +725,11 @@ impl Certificate {
         Some(())
     }
 
-    /// For a defining objective row `c0*z + sum(a_j*x_j) + offset = 0`, return
-    /// `(signed_offset, max_{j!=0} |a_j/c0|)` so an exact zero-optimum bound
-    /// can tolerate solver noise scaled to the objective coefficients.
-    fn objective_info(&self) -> Option<(Q, Q)> {
-        let mut rows = self
-            .rows
-            .iter()
-            .filter(|r| r.sense != "n" && r.form.coefficients.contains_key(&0));
-        let (Some(row), None) = (rows.next(), rows.next()) else {
-            return None;
-        };
-        if row.sense != "e" {
-            return None;
-        }
-        let c0 = row.form.coefficients.get(&0).filter(|c| !c.is_zero())?;
-        let offset = -&self.sign * &row.form.offset / c0;
-        let scale = row
-            .form
-            .coefficients
-            .iter()
-            .filter(|&(&j, _)| j != 0)
-            .map(|(_, a)| (a / c0).abs())
-            .max()
-            .unwrap_or_else(Q::zero)
-            .min(Q::one());
-        Some((offset, scale))
-    }
-
     /// A small violation times a large price can move the objective far
     /// beyond its true optimum, so the gap counts on both sides.
     fn closes(&self, value: &Q, bound: &Q) -> bool {
         let gap = value - bound;
-        if gap <= self.tolerance && gap >= -&self.excess {
-            return true;
-        }
-        !self.strict
-            && self.objective_info().is_some_and(|(offset, scale)| {
-                *bound == offset && gap.abs() * Q::from_integer(1_000_000_000.into()) <= scale
-            })
+        gap <= self.tolerance && gap >= -&self.excess
     }
 
     pub fn lp(&self, p: &Problem, out: &mut Solution) -> Option<Q> {
@@ -764,16 +747,7 @@ impl Certificate {
         let x = self.vertex_point(&point, &out.duals)?;
         // Another point has another value. The gap that the first one may
         // have can be far too wide for it.
-        let moved_primal: Vec<f64> = x
-            .iter()
-            .map(|q| q.to_f64().filter(|v| v.is_finite()))
-            .collect::<Option<_>>()?;
-        let moved = Self::at(
-            p,
-            self.sign.is_negative(),
-            *moved_primal.first()?,
-            &moved_primal,
-        )?;
+        let moved = Self::with_unit(p, self.sign.is_negative(), x.first()?.to_f64()?, self.unit)?;
         let bound = moved.lower_bound(&x, &out.duals, None)?;
         if !moved.closes(&(&self.sign * x.first()?), &bound) {
             return None;
@@ -798,11 +772,7 @@ impl Certificate {
     fn update_gap(&mut self, p: &Problem, out: &Solution, x: &[Q]) -> Option<()> {
         let z = x.first()?.to_f64()?;
         if Some(z) != out.objective {
-            let primal: Vec<f64> = x
-                .iter()
-                .map(|q| q.to_f64().filter(|v| v.is_finite()))
-                .collect::<Option<_>>()?;
-            (self.tolerance, self.excess) = Self::gaps(p, z, &primal)?;
+            (self.tolerance, self.excess) = Self::gaps(p, z, self.unit)?;
         }
         Some(())
     }
@@ -1094,7 +1064,7 @@ mod tests {
                 duals: vec![1.],
                 ..Default::default()
             };
-            let cert = Certificate::at(&p, true, z, &out.primal).unwrap();
+            let cert = Certificate::new(&p, true, z).unwrap();
             assert_eq!(cert.lp(&p, &mut out).is_some(), y == 1., "{:?}", out.primal);
             assert_eq!(out.objective, Some(if y == 1. { 1. } else { z }));
         }
@@ -1162,7 +1132,7 @@ mod tests {
             0.5138351498327625,
             0.49094743567058496,
         ];
-        let cert = Certificate::at(&p, false, bad[0], &bad).unwrap();
+        let cert = Certificate::scaled(&p, false, bad[0]).unwrap();
         let bound = decimal(1e-10).unwrap();
         assert!(!cert.closes(&rational(bad[0]).unwrap(), &bound));
         let mut out = Solution {
@@ -1179,7 +1149,7 @@ mod tests {
         // Maximize: max 1e-10*x + 2e-10*y, x + y <= 1 at suboptimal point z = 1.5e-10.
         let p_max = model(1e-10, 2e-10, 0., "l", 1.);
         let bad_max = [1.5e-10, 0.5, 0.5];
-        let cert_max = Certificate::at(&p_max, true, bad_max[0], &bad_max).unwrap();
+        let cert_max = Certificate::scaled(&p_max, true, bad_max[0]).unwrap();
         assert!(!cert_max.closes(
             &(-rational(bad_max[0]).unwrap()),
             &(-decimal(2e-10).unwrap())
@@ -1188,22 +1158,46 @@ mod tests {
         // Constant offset: min 1000 + 1e-10*x + 2e-10*y, x + y >= 1 at suboptimal point.
         let p_const = model(1e-10, 2e-10, 1000., "g", 1.);
         let bad_const = [1000. + 1.5e-10, 0.5, 0.5];
-        let cert_const = Certificate::at(&p_const, false, bad_const[0], &bad_const).unwrap();
+        let cert_const = Certificate::scaled(&p_const, false, bad_const[0]).unwrap();
         assert!(!cert_const.closes(
             &rational(bad_const[0]).unwrap(),
             &(q(1000) + decimal(1e-10).unwrap()),
         ));
 
-        // Tiny RHS with unit coefficients: min x + 2*y, x + y >= 1e-10 at suboptimal point.
-        let p_rhs = model(1., 2., 0., "g", 1e-10);
-        let bad_rhs = [1.5e-10, 0.5e-10, 0.5e-10];
-        let cert_rhs = Certificate::at(&p_rhs, false, bad_rhs[0], &bad_rhs).unwrap();
-        assert!(!cert_rhs.closes(&rational(bad_rhs[0]).unwrap(), &decimal(1e-10).unwrap()));
+        // The unit follows the costs, not the value. Costs of one or more
+        // keep the fixed gap of the other solvers, at a tiny value too.
+        for (c1, c2, rhs) in [(1., 2., 1e-10), (3., 0., 0.), (0.5, 2., 7.)] {
+            let p = model(c1, c2, 0., "g", rhs);
+            let (fixed, own) = (Certificate::new, Certificate::scaled);
+            let [fixed, own] = [fixed(&p, false, rhs), own(&p, false, rhs)].map(Option::unwrap);
+            assert_eq!(
+                (&own.tolerance, &own.excess),
+                (&fixed.tolerance, &fixed.excess)
+            );
+        }
+        // A factor on the whole objective changes nothing.
+        let gap = |f: f64, z: f64| {
+            let p = model(0.5 * f, 0.25 * f, 8. * f, "g", 1.);
+            let cert = Certificate::scaled(&p, false, z * f).unwrap();
+            [cert.tolerance, cert.excess].map(|v| v.to_f64().unwrap() / f)
+        };
+        for z in [8., 8.5, 100.] {
+            let (one, tiny) = (gap(1., z), gap(2f64.powi(-40), z));
+            for (a, b) in one.iter().zip(tiny) {
+                assert!((a - b).abs() <= 1e-12 * a, "{z} {one:?} {tiny:?}");
+            }
+        }
+        // A constant alone, or a second row with the objective, has no unit.
+        let mut two = model(1e-10, 2e-10, 0., "g", 1.);
+        assert!(cost_unit(&two).is_some());
+        two.rows.push(two.rows[0].clone());
+        assert!(cost_unit(&two).is_none());
+        assert!(cost_unit(&model(0., 0., 5., "g", 1.)).is_none());
 
         // Exact zero optimum must still be confirmed.
         let p_zero = model(1e-10, 2e-10, 0., "g", 0.);
         let zero = [0., 0., 0.];
-        let cert_zero = Certificate::at(&p_zero, false, 0., &zero).unwrap();
+        let cert_zero = Certificate::scaled(&p_zero, false, 0.).unwrap();
         assert!(cert_zero.closes(&Q::zero(), &Q::zero()));
         let mut out_zero = Solution {
             objective: Some(0.),
@@ -1229,7 +1223,7 @@ mod tests {
                     model_status: 1,
                     ..Solution::default()
                 };
-                let cert = Certificate::at(&p, true, z, &out.primal).unwrap();
+                let cert = Certificate::new(&p, true, z).unwrap();
                 let verdict = cert.mip(&p, &mut out, |_| Some(q(-1)), |_, _| None, |_, _| None);
                 assert_eq!(verdict == Some(true) && out.model_status == 1, y == 1.);
                 if y == 1. {
@@ -1265,6 +1259,7 @@ mod tests {
             strict: false,
             tolerance: decimal(1e-9).unwrap(),
             excess: decimal(1e-6).unwrap(),
+            unit: None,
             small_problem: true,
         };
         for (price, valid) in [(1e12, false), (1., true)] {
@@ -1351,6 +1346,7 @@ mod tests {
             strict: true,
             tolerance: q(0),
             excess: q(0),
+            unit: None,
             small_problem: true,
         };
         let mut dense = cert.bounds.clone();
@@ -1385,6 +1381,7 @@ mod tests {
                 strict: true,
                 tolerance: Q::zero(),
                 excess: q(0),
+                unit: None,
                 small_problem: true,
             };
             let prior =
@@ -1417,6 +1414,7 @@ mod tests {
             strict: false,
             tolerance: q(1),
             excess: q(0),
+            unit: None,
             small_problem: true,
         };
         let cost = q(1_000_000) + q(3) / q(10);
@@ -1463,6 +1461,7 @@ mod tests {
                 strict: false,
                 tolerance: rational(1e-6 * z.abs()).unwrap(),
                 excess: q(1),
+                unit: None,
                 small_problem: false,
             };
             let claim = |z: f64, x: f64| Solution {
@@ -1521,6 +1520,7 @@ mod tests {
             strict: true,
             tolerance: Q::zero(),
             excess: q(0),
+            unit: None,
             small_problem: true,
         };
         let v = [0.3999999999999999, 3.999999999999999e-10];
@@ -1560,6 +1560,7 @@ mod tests {
             strict: true,
             tolerance: Q::zero(),
             excess: q(0),
+            unit: None,
             small_problem: true,
         };
         let point = cert.snap(&[0.4999999999999999, 0.5], &[]).unwrap();

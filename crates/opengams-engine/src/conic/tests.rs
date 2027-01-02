@@ -302,6 +302,72 @@ fn tiny_lp_objectives_solve_accurately_and_keep_marginals() {
 }
 
 #[test]
+fn a_zero_optimum_keeps_its_status() {
+    // The interior point misses zero by about 1e-10 of the costs.
+    for rows in [
+        "f..z=e=p+q; g..5*x+4*y+p-q=e=0.5;",
+        "f..z=e=0.01*p+0.01*q; g..5*x+4*y+p-q=e=0.5;",
+        "f..z=e=0.001*p+0.0025*q; g..5*x+4*y+p-q=e=0.5;",
+        "f..z=e=3*y; g..2*x+3*y=l=0.2;",
+        "f..z=g=0; g..2*x=g=0.6;",
+    ] {
+        let out = run_with(&format!(
+            "positive variables x, y, p, q; variable z; equations f, g; {rows}
+             model m/all/; solve m using lp min z;"
+        ));
+        let r = &out["solves"][0];
+        assert_eq!(r["model_status"], 1, "{rows} {out}");
+        assert_eq!(r["solve_status"], 1, "{rows} {out}");
+        let z = r["objective"].as_f64().unwrap();
+        assert!(z.abs() <= 1e-9, "{rows} {z}");
+    }
+}
+
+#[test]
+fn tiny_objectives_keep_their_status_with_highs() {
+    if !opengams_native::HAS_HIGHS {
+        return;
+    }
+    let solve = |source: &str| {
+        let mut out = run(&Job {
+            source: source.into(),
+            ..Job::default()
+        });
+        out["solves"][0].take()
+    };
+    for (constant, best) in [("", 1e-12), ("1000 +", 1000.000000000001)] {
+        let r = solve(&format!(
+            "option lp=highs; positive variables x, y; variable z; equations o, c;
+             o.. z =e= {constant} 1e-12*x + 2e-12*y; c.. x + y =g= 1;
+             model m/all/; solve m using lp min z;"
+        ));
+        assert_eq!(
+            (&r["model_status"], &r["solve_status"]),
+            (&json!(1), &json!(1)),
+            "{r}"
+        );
+        assert!(
+            (r["objective"].as_f64().unwrap() - best).abs() <= 1e-15 * best.max(1.),
+            "{r}"
+        );
+    }
+    // The automatic choice takes HiGHS for this many columns.
+    for choice in ["", "option lp=highs;"] {
+        let r = solve(&format!(
+            "{choice} set i/1*300/; positive variables x(i); variable z; equations o, c;
+             o.. z =e= sum(i, 1e-11*ord(i)*x(i)); c.. sum(i, x(i)) =g= 1;
+             model m/all/; solve m using lp min z;"
+        ));
+        assert_eq!(
+            (&r["model_status"], &r["solve_status"]),
+            (&json!(1), &json!(1)),
+            "{choice}"
+        );
+        assert_eq!(r["solver"], "highs", "{choice}");
+    }
+}
+
+#[test]
 fn a_moved_point_is_measured_by_its_own_value() {
     // The point of the interior method is off by 1e-8 in x, which costs
     // millions. The gap allowed for that value would accept any z.

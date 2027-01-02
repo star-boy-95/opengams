@@ -161,9 +161,9 @@ impl<'a> Model<'a> {
     }
 
     /// The conic model, the place of every constraint in it, and any power-of-two
-    /// scaling applied to a tiny objective. Columns keep their numbers: one
+    /// scaling applied to an objective below `small`. Columns keep their numbers: one
     /// without a use costs nothing and stays at a bound or at zero.
-    fn compile(&self, clock: &Clock) -> Result<(Conic, Vec<Place>, f64)> {
+    fn compile(&self, clock: &Clock, small: f64) -> Result<(Conic, Vec<Place>, f64)> {
         let n = self.bounds.len();
         let mut out = Conic {
             cost: vec![0.; n],
@@ -193,7 +193,7 @@ impl<'a> Model<'a> {
             .map(|&(_, v)| v.abs())
             .chain(out.cost.iter().map(|v| v.abs()))
             .fold(0f64, f64::max);
-        let obj_scale = if obj_max > 0. && obj_max < 1e-3 {
+        let obj_scale = if obj_max > 0. && obj_max < small {
             let exp = (-obj_max.log2().ceil() as i32).clamp(1, 900);
             let factor = 2f64.powi(exp);
             let fits = out.quadratic.iter().all(|&(_, v)| (v * factor).is_finite())
@@ -470,7 +470,8 @@ pub(crate) fn linear(p: &Problem, s: &Solve) -> Result<Solution> {
         return Ok(verdict(4, 1, BOUNDS.into()));
     };
     let m = Model::new(p, s, bounds)?;
-    let (conic, places, obj_scale) = m.compile(&clock)?;
+    // The proof measures the gap in the unit of any cost below one.
+    let (conic, places, obj_scale) = m.compile(&clock, 1.)?;
     let found = conic
         .solve(&limits(p, &clock))
         .map_err(|why| Diagnostic::gap(s.line, why))?;
@@ -980,7 +981,7 @@ fn solve_connected(p: &Problem, s: &Solve) -> Result<Solution> {
 fn solve_with_bounds(p: &Problem, s: &Solve, bounds: Vec<(f64, f64)>) -> Result<Solution> {
     let clock = clock(p);
     let m = Model::new(p, s, bounds)?;
-    let (conic, places, obj_scale) = m.compile(&clock)?;
+    let (conic, places, obj_scale) = m.compile(&clock, 1e-3)?;
     let gap = |why| Diagnostic::gap(s.line, why);
     let found = conic.solve(&limits(p, &clock)).map_err(gap)?;
     let status = status_of(p, &m, &found);

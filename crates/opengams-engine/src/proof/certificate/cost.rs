@@ -187,6 +187,7 @@ mod tests {
             strict: false,
             tolerance: decimal(1e-6).unwrap(),
             excess: Q::zero(),
+            unit: None,
             small_problem: true,
         }
     }
@@ -214,6 +215,7 @@ mod tests {
                 strict: false,
                 tolerance: Q::zero(),
                 excess: Q::zero(),
+                unit: None,
                 small_problem: false,
             };
             let mut raw = [-0.1 * sign as f64, 300_000., 1., -1e-10, 0.];

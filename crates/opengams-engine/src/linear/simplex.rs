@@ -345,7 +345,7 @@ pub(super) fn verified(p: &Problem, s: &Solve) -> Result<Solution> {
     let certified = match out.model_status {
         1 => {
             out.objective
-                .and_then(|z| Certificate::at(p, s.maximize, z, &out.primal))
+                .and_then(|z| Certificate::new(p, s.maximize, z))
                 .and_then(|cert| cert.lp(p, &mut out))
                 .is_some()
                 && crate::proof::verify_export(p, &out, s.maximize, s.line).is_ok()

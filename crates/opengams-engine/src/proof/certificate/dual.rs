@@ -336,6 +336,7 @@ mod tests {
             strict: true,
             tolerance: Q::zero(),
             excess: Q::zero(),
+            unit: None,
             small_problem: true,
         }
     }
