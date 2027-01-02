@@ -94,6 +94,8 @@ const COMP_REL_TOL: f64 = 1e-4;
 const FACTOR_WORK_LIMIT: usize = 60_000_000;
 /// Entries all pivots of `signed_multipliers` together may pass.
 const SIGN_PIVOT_WORK: usize = 20_000_000;
+/// Work of the search for a better point, in floating point operations: a few 10 ms.
+const BESIDE_WORK: usize = 50_000_000;
 const DENSE_LIMIT: usize = 500;
 const DENSE_FLAT_LIMIT: usize = 2000;
 const MAX_FLAT_DENSE: usize = 16;
@@ -433,6 +435,11 @@ fn check_range_limits(
 
 /// The exact values of a row at the sum `y + d`, which needs more digits than a float.
 fn range_at(p: &Problem, r: &Row, y: &[f64], d: &[f64]) -> Option<[f64; 2]> {
+    enclosure::original(&steps_at(p, r, d)?, y)
+}
+
+/// A row as written, with `d` added to the columns.
+fn steps_at(p: &Problem, r: &Row, d: &[f64]) -> Option<Vec<Step>> {
     let mut steps = Vec::with_capacity(r.expression.len());
     for &step in &r.expression {
         match step {
@@ -443,7 +450,7 @@ fn range_at(p: &Problem, r: &Row, y: &[f64], d: &[f64]) -> Option<[f64; 2]> {
             _ => steps.push(step),
         }
     }
-    enclosure::original(&steps, y)
+    Some(steps)
 }
 
 /// For each free column that only one row has, the number of that row among those that
@@ -1050,6 +1057,11 @@ fn certify_inner(
         &late,
         &budget_reason,
     ) {
+        Ok(None) if !is_convex && ctx.falls_beside(&mut graph, &dual, &denom, &late).is_some() => {
+            CertVerdict::FeasibleNonoptimal(RejectReason::CurvatureOrDescent(
+                "a better point lies beside".into(),
+            ))
+        }
         Ok(None) => CertVerdict::Certified(Certified(())),
         Ok(Some(why)) => CertVerdict::BudgetUnfinished(why),
         Err(reason) => {
@@ -3752,6 +3764,200 @@ impl<'a> Ctx<'a> {
         true
     }
 
+    /// `Some` if a better point lies beside one that the curvature checks confirmed.
+    ///
+    /// They hold a limit in place by any price, also by one that is only rounding. Here a
+    /// price far below the largest one holds nothing. The curvature is least along an
+    /// eigenvector with some of these limits held, so sets of them are searched. That only
+    /// finds directions: the objective itself decides, in exact arithmetic on the rows as
+    /// written. All work is limited, and a search that ends early gives nothing.
+    fn falls_beside(
+        &self,
+        graph: &mut Program,
+        dual: &RecoveredDuals,
+        denom: &[f64],
+        late: &impl Fn(usize) -> bool,
+    ) -> Option<()> {
+        use opengams_native::dense::{PseudoInverse as Inverse, right_singular, symmetric};
+        let cols: Vec<usize> = (0..self.x.len()).filter(|&j| !self.is_elim(j)).collect();
+        let (k, m) = (cols.len(), self.constrained.len());
+        let done = Cell::new(0usize);
+        let spend = |work: usize| {
+            done.set(done.get().saturating_add(work));
+            #[cfg(test)]
+            tests::BESIDE_DONE.set(done.get());
+            (done.get() <= BESIDE_WORK && !late(0)).then_some(())
+        };
+        spend(k.saturating_mul(10 * k * k + 10 * m))?;
+        let h = self.hessian_at(graph, self.x, &dual.lambda)?;
+        let along = |a: &[f64], b: &[f64]| a.iter().zip(b).map(|(x, y)| x * y).sum::<f64>();
+        let size = |a: &[f64]| a.iter().fold(0f64, |a, v| a.max(v.abs()));
+        // From here on a column counts in units of its level, or of 1 near zero.
+        let unit = cols.iter().map(|&j| self.x[j].abs());
+        let unit: Vec<f64> = unit.map(|v| if v < TOL { 1. } else { v }).collect();
+        let mut pos = vec![None; self.x.len()];
+        cols.iter().enumerate().for_each(|(c, &j)| pos[j] = Some(c));
+        // The curvature, and the size of the terms that cancel in the slope of a column.
+        let mut curve = vec![0.; k * k];
+        let mut terms: Vec<f64> = (0..k).map(|c| denom[cols[c]] * unit[c]).collect();
+        for (&[i, j], &v) in self.hess_pat.iter().zip(&h) {
+            if let (Some(a), Some(b)) = (pos[i as usize], pos[j as usize]) {
+                let v = v * unit[a] * unit[b];
+                (curve[a * k + b], curve[b * k + a]) = (v, v);
+                terms[a] += (v * self.x[j as usize] / unit[b]).abs();
+                terms[b] += (v * self.x[i as usize] / unit[a]).abs();
+            }
+        }
+        // The limits met here: the way out, the row with its unit, and if a price holds it.
+        let (bend, small) = (size(&curve), 1e-9 * size(&terms));
+        let (mut limits, mut sides) = (Vec::new(), vec![vec![0.; k]; m]);
+        for (&[i, j], &g) in self.jac_pat.iter().zip(&self.jac) {
+            if let Some(c) = pos[j as usize] {
+                sides[i as usize][c] = g * unit[c];
+            }
+        }
+        for (i, mut side) in sides.into_iter().enumerate() {
+            let (sense, most) = (self.constrained[i].1.sense, size(&side));
+            let out = if sense == "g" { -1. } else { 1. } / most;
+            let held = sense == "e" || dual.lambda[i].abs() * most > small;
+            if !self.is_obj_row(i) && most > 0. && (held || -out * self.values[i] <= TOL) {
+                side.iter_mut().for_each(|v| *v *= out);
+                limits.push((side, Some((i, out)), held));
+            }
+        }
+        for (c, &j) in cols.iter().enumerate() {
+            let v = &self.p.cols[j];
+            let (low, high) = (self.x[j] - v.lo, v.up - self.x[j]);
+            for (gap, z, out) in [(low, dual.z_lo[j], -1.), (high, dual.z_up[j], 1.)] {
+                let held = z * unit[c] > small;
+                if held || gap <= TOL * unit[c] {
+                    let side = (0..k).map(|b| if b == c { out } else { 0. });
+                    limits.push((side.collect(), None, held));
+                }
+            }
+        }
+        // Whether the objective falls about as the curvature tells, `t` along `way`, with no
+        // limit missed by more than now. The rounding of the step counts at the row's price.
+        let falls_along =
+            |way: &[f64], t: f64, fall: f64, rows: &[Option<(usize, f64)>], back: &Inverse| {
+                let mut d = vec![0.; self.x.len()];
+                (0..k).for_each(|c| d[cols[c]] = t * way[c] * unit[c]);
+                // What a row changes by, or its value at the end of the step.
+                let row = |i: usize, d: &[f64], change: bool| {
+                    let r = self.constrained[i].1;
+                    spend(400 * r.expression.len())?;
+                    let mut steps = steps_at(self.p, r, d)?;
+                    if change {
+                        steps.extend(r.expression.iter().copied());
+                        steps.push(Step::Binary(Op::Sub));
+                    }
+                    enclosure::directed(&steps, self.x)
+                };
+                // Follow the held rows, which may bend. A column at its bound stays there.
+                for _ in 0..8 {
+                    let mut miss = vec![0.; rows.len() + 1];
+                    for (miss, r) in miss[1..].iter_mut().zip(rows) {
+                        if let Some((i, out)) = *r {
+                            *miss = -out * row(i, &d, true)?.iter().sum::<f64>() / 2.;
+                        }
+                    }
+                    for (c, more) in back.apply(&miss).into_iter().enumerate() {
+                        let (x, v) = (self.x[cols[c]], &self.p.cols[cols[c]]);
+                        if way[c] != 0. || (x != v.lo && x != v.up) {
+                            d[cols[c]] += more * unit[c];
+                        }
+                    }
+                }
+                if !(0..k).all(|c| {
+                    let (v, x, d) = (&self.p.cols[cols[c]], self.x[cols[c]], d[cols[c]]);
+                    let kept = d == 0. || if d < 0. { d > v.lo - x } else { d < v.up - x };
+                    kept && d.abs() <= 2. * t * unit[c]
+                }) {
+                    return Some(false);
+                }
+                let mut room = vec![None; m];
+                for (&[i, j], &g) in self.jac_pat.iter().zip(&self.jac) {
+                    let term = 16. * f64::EPSILON * (g * d[j as usize]).abs();
+                    if d[j as usize] != 0. {
+                        *room[i as usize].get_or_insert(0.) += term;
+                    }
+                }
+                // The objective is a column of its own, or what its row leaves for it.
+                let (mut low, mut high) = (self.sign * d[0], self.sign * d[0]);
+                for (i, room) in (0..m).filter_map(|i| Some((i, room[i]?))) {
+                    let ([lo, hi], price) = (row(i, &d, true)?, dual.lambda[i]);
+                    if self.is_obj_row(i) {
+                        low += (price * lo).min(price * hi);
+                        high += (price * lo).max(price * hi);
+                        continue;
+                    }
+                    let held = rows.iter().flatten().any(|r| r.0 == i);
+                    let over = |[lo, hi]: [f64; 2]| match self.constrained[i].1.sense {
+                        "l" if !held => hi,
+                        "g" if !held => -lo,
+                        _ => hi.max(-lo),
+                    };
+                    let worse = over([lo, hi]).max(0.);
+                    if worse > room && (held || over(row(i, &d, false)?) > 0.) {
+                        return Some(false);
+                    }
+                    high += price.abs() * worse;
+                }
+                let gain = 0.5 * fall * t * t;
+                Some(high <= 0.25 * gain && low >= 4. * gain)
+            };
+        // Each set of limits to hold grows by loose ones after its last one.
+        let held: Vec<_> = (0..limits.len()).filter(|&i| limits[i].2).collect();
+        let (mut sets, mut at) = (vec![(held, 0)], 0);
+        while at < sets.len() {
+            let (set, next) = std::mem::take(&mut sets[at]);
+            at += 1;
+            let tall = set.len() + 1;
+            let cost = 10_000 + 100 * limits.len() + 10 * tall * k * tall.max(k);
+            spend(cost)?;
+            let mut matrix = vec![0.; k];
+            matrix.extend(set.iter().flat_map(|&i| &limits[i].0));
+            let svd = right_singular(matrix.clone(), tall, k).ok()?;
+            let rank = svd.values.iter().filter(|&&s| s > 1e-9 * svd.values[0]);
+            let free: Vec<&[f64]> = svd.vectors.chunks(k).skip(rank.count()).collect();
+            if free.is_empty() {
+                continue;
+            }
+            let mut reduced = Vec::new();
+            for u in &free {
+                let bent: Vec<f64> = curve.chunks(k).map(|h| along(h, u)).collect();
+                reduced.extend(free.iter().map(|u| along(&bent, u)));
+            }
+            let eig = symmetric(reduced, free.len()).ok()?;
+            let falls = eig.values.iter().filter(|&&v| v < -1e-9 * bend).count();
+            for (i, side) in (0..falls).flat_map(|i| [(i, 1.), (i, -1.)]) {
+                let w = &eig.vectors[i * free.len()..];
+                let part = |c: usize| w.iter().zip(&free).map(|(w, u)| w * u[c]).sum::<f64>();
+                let clean = |v: f64| if v.abs() > 1e-12 { side * v } else { 0. };
+                let d: Vec<f64> = (0..k).map(|c| clean(part(c))).collect();
+                // Shorter steps than `first` drown in the rounding of the slopes.
+                let round: f64 = d.iter().zip(&terms).map(|(d, t)| (d * t).abs()).sum();
+                let first = (8. * f64::EPSILON * round / -eig.values[i]).max(1e-9);
+                if first > NEAR || limits.iter().any(|l| !l.2 && along(&l.0, &d) > 1e-9) {
+                    continue;
+                }
+                spend(cost)?;
+                let back = Inverse::new(matrix.clone(), tall, k, 1e-9).ok()?;
+                let rows: Vec<_> = set.iter().map(|&i| limits[i].1).collect();
+                let mut steps = [NEAR, (first * NEAR).sqrt(), first].into_iter();
+                let along = |t| falls_along(&d, t, eig.values[i], &rows, &back);
+                if steps.try_fold(true, |all, t| Some(all && along(t)?))? {
+                    return Some(());
+                }
+            }
+            if falls > 0 {
+                let more = (next..limits.len()).filter(|&i| !limits[i].2);
+                sets.extend(more.map(|i| ([&set[..], &[i]].concat(), i + 1)));
+            }
+        }
+        None
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn check_flat_higher_order(
         &self,
@@ -4215,6 +4421,7 @@ fn is_sum_of_squares_objective(r: &Row, lam: f64) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    thread_local!(pub(super) static BESIDE_DONE: Cell<usize> = const { Cell::new(0) });
     use crate::nonlinear::tests::generated;
 
     fn available() -> bool {
@@ -5145,6 +5352,153 @@ mod tests {
                 matches!(found, CertVerdict::FeasibleNonoptimal(_)),
                 "{rows}: {found:?}"
             );
+        }
+    }
+
+    #[test]
+    fn a_price_left_by_rounding_holds_nothing() {
+        if !available() {
+            return;
+        }
+        for (source, at, right) in [
+            // Along 3*b = a the objective is -3*sqr(a). The price of a >= 0 is zero.
+            (
+                "a.lo = 0; equations o, r; o.. z =e= -3*sqr(a) + 6*a - 18*b; r.. 3*b - a =l= 0;",
+                [0., 0., 0., 0.],
+                false,
+            ),
+            // The same with a bound on z, and with a price of 1 instead of zero.
+            (
+                "a.lo = 0; z.lo = -1e12; equations o, r;
+                 o.. z =e= -3*sqr(a) + 6*a - 18*b; r.. 3*b - a =l= 0;",
+                [0., 0., 0., 0.],
+                false,
+            ),
+            (
+                "a.lo = 0; equations o, r; o.. z =e= -3*sqr(a) + 7*a - 18*b; r.. 3*b - a =l= 0;",
+                [0., 0., 0., 0.],
+                true,
+            ),
+            // A curved row that takes back 2*sqr(a)/3, or more than the 3*sqr(a).
+            (
+                "a.lo = 0; equations o, r;
+                 o.. z =e= -3*sqr(a) + 6*a - 18*b; r.. 3*b + sqr(b) - a =l= 0;",
+                [0., 0., 0., 0.],
+                false,
+            ),
+            (
+                "a.lo = 0; equations o, r;
+                 o.. z =e= -3*sqr(a) + 6*a - 18*b; r.. 3*b + 5*sqr(b) - a =l= 0;",
+                [0., 0., 0., 0.],
+                true,
+            ),
+            // The prices are level along the row, and 4*a*c falls with a*c < 0.
+            (
+                "equations o, r; o.. z =e= 4*a*c + 3*sqr(b) - 3006*b - 2000*c;
+                 r.. 3*b + 2*c =e= 3;",
+                [0., 1., 0., -3003.],
+                false,
+            ),
+            // A real price of 15 next to one of 1e14 holds its bound.
+            (
+                "b.lo = 0; d.lo = 0; a.up = 5.4; d.up = 11; equations o, r;
+                 o.. z =e= -5*a*b - 30*a*c - 20*sqr(b) + 20*b*c + 100000000000012*b + 20*sqr(c)
+                     - 20*c*d + 199999999999982*c + 15*sqr(d);
+                 r.. 10000*b + 20000*c =g= 0;",
+                [-0.6, 0., 0., 0.],
+                true,
+            ),
+            // Convex with every price zero.
+            (
+                "a.lo = 0; b.lo = 0; equations o, r; o.. z =e= sqr(a - b); r.. a + b =g= 0;",
+                [0., 0., 0., 0.],
+                true,
+            ),
+        ] {
+            let (p, s) = generated(&format!("variables a, b, c, d, z; {source}"));
+            let x: Vec<f64> = p
+                .cols
+                .iter()
+                .map(|c| match c.name.as_str() {
+                    "a" => at[0],
+                    "b" => at[1],
+                    "c" => at[2],
+                    "z" => at[3],
+                    _ => 0.,
+                })
+                .collect();
+            let found = certify(&p, &s, &x);
+            assert_eq!(
+                matches!(found, CertVerdict::Certified(_)),
+                right,
+                "{source}: {found:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_step_that_proves_nothing_refuses_nothing() {
+        if !available() {
+            return;
+        }
+        for source in [
+            // The step along the rows misses an equation by 1.
+            "variables a, b, z; a.lo = 0; a.up = 1; b.lo = 0; equations o, r, t;
+             o.. z =e= b - sqr(a); r.. a + 1e15*b =e= 0; t.. b =e= 0;",
+            // The Lagrangian falls, and the objective does not.
+            "variables a, b, c, z; a.lo = 0; a.up = 2; equations o, r, s, t;
+             o.. z =e= 6*a - 18*b + c + 0.01*sqr(a); r.. 3*b - a =l= 0;
+             s.. c - 7.1*sqr(c) + sqr(a)/0.9 =g= 0; t.. c =g= 0;",
+            "variables a, b, z; b.up = 0; equations o, r, s; o.. z =e= 4*sqr(a) + 2*a - 6*b;
+             r.. 3*b =l= a + 5*sqr(a); s.. 3*b =l= a + sqr(a);",
+            // Terms of 1e14 cancel and leave a slope of 1.
+            "variables a, z; a.lo = 0; a.up = 1; equations o;
+             o.. z =e= 1e14*sqr(a + 1) - 1e14*sqr(a + 1) + a - 0.1*sqr(a);",
+            "variables a, z; a.lo = 0; a.up = 1; equations o;
+             o.. z =e= 1e14*sqr(a + 1) - 1e14*sqr(a + 1) + a - 2*sqr(a);",
+            // A better point lies far away, and no path leads there.
+            "variables a, b, z; a.lo = 0; a.up = 1; equations o, r, s;
+             o.. z =e= 6*a - 18*b - 3*sqr(a); r.. 3*b - a =l= 0; s.. sqr(a)*(0.7 - a) =l= 0;",
+        ] {
+            let (p, s) = generated(source);
+            let found = certify(&p, &s, &vec![0.; p.cols.len()]);
+            assert!(
+                matches!(found, CertVerdict::Certified(_)),
+                "{source}: {found:?}"
+            );
+        }
+    }
+
+    /// Many limits to hold or not, in many sets: the work stays below its limit.
+    #[test]
+    fn the_search_for_a_better_point_is_bounded() {
+        if !available() {
+            return;
+        }
+        let sets = |n: usize| {
+            format!(
+                "set i /1*{n}/; parameter k(i); k(i) = 3.5 + ord(i)*1e-3; positive variable a(i);
+                 variables b(i), c(i), z; equations o, r(i), q(i), s(i); a.up(i) = 1;
+                 o.. z =e= sum(i, b(i) - k(i)*sqr(a(i)) + 6*a(i) - 18*c(i));
+                 r(i).. sqr(a(i)) =l= b(i); q(i).. 5*sqr(a(i)) =l= b(i); s(i).. 3*c(i) =l= a(i);"
+            )
+        };
+        let cancel = "set i /1*180/; variables a(i), b(i), z; a.lo(i) = 0; a.up(i) = 1;
+             equations o, r(i), s(i); r(i).. b(i) + sqr(b(i)) =e= 0; s(i).. sqr(a(i)) =l= 0;
+             o.. z =e= sum(i, 1e14*sqr(a(i) + 1) - 1e14*sqr(a(i) + 1) + a(i) - 0.1*sqr(a(i)));";
+        for source in [sets(10), sets(30), sets(60), sets(100), cancel.into()] {
+            let (p, s) = generated(&source);
+            BESIDE_DONE.set(0);
+            let found = certify(&p, &s, &vec![0.; p.cols.len()]);
+            assert!(
+                matches!(found, CertVerdict::Certified(_)),
+                "{source}: {found:?}"
+            );
+            // The step that goes over the limit is counted, but not done.
+            let (done, n) = (BESIDE_DONE.get(), p.cols.len());
+            println!("WORK {n} {done}");
+            assert!(done > 0, "{source}: not searched");
+            assert!(done <= BESIDE_WORK + 30 * n * n * n, "{source}: {done}");
         }
     }
 }
