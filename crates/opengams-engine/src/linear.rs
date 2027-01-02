@@ -192,7 +192,8 @@ fn confirms_weaker(
         return matches!(found.model_status, 4 | 10).then_some(());
     }
     let lower = match found.model_status {
-        1 => Certificate::new(&weak, s.maximize, found.objective?)?.allowed(found.objective?)?,
+        1 => Certificate::at(&weak, s.maximize, found.objective?, &found.primal)?
+            .allowed(found.objective?)?,
         8 => signed(s, found.bound?)?,
         _ => return None,
     };
@@ -390,7 +391,7 @@ fn external(p: &Problem, s: &Solve, interface: Interface, rate: &Rate) -> Result
     }
     let gap = |why: &str| Diagnostic::gap(s.line, why);
     let z = out.objective.ok_or_else(|| gap("missing objective"))?;
-    let proof = Certificate::new(p, s.maximize, z)
+    let proof = Certificate::at(p, s.maximize, z, &out.primal)
         .ok_or_else(|| gap("cannot reconstruct optimality certificate"))?;
     let confirmed = if p.cols.iter().any(|v| v.integer) {
         proof.mip(
@@ -412,7 +413,8 @@ fn external(p: &Problem, s: &Solve, interface: Interface, rate: &Rate) -> Result
                 if candidate.model_status != 1 {
                     return None;
                 }
-                Certificate::new(&lp, s.maximize, candidate.objective?)?.lp(&lp, &mut candidate)
+                Certificate::at(&lp, s.maximize, candidate.objective?, &candidate.primal)?
+                    .lp(&lp, &mut candidate)
             },
             |proof, goal| {
                 let goal = proof

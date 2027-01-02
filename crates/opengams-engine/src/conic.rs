@@ -41,9 +41,6 @@ struct Model<'a> {
     defined: Option<(usize, Q)>,
     objective: Poly,
     constraints: Vec<Constraint>,
-    /// The value of a linear objective whose large constant the solver
-    /// does not see.
-    value: Option<Poly>,
     /// The worst of its rows.
     reading: Reading,
 }
@@ -114,23 +111,6 @@ impl<'a> Model<'a> {
             }
             _ => None,
         };
-        let mut value = None;
-        let defined = if matches!(s.kind.as_str(), "lp" | "rmip") {
-            // The reference keeps the row of a linear objective. Without
-            // its constant the solver does not lose the other terms.
-            if let Some((i, a)) = &defined
-                && let Some(row) = polys[*i].as_mut()
-                && number(&(&row.constant / a))?.abs() > 1e4
-            {
-                let mut rest = row.clone();
-                rest.linear.remove(&0);
-                value = Some(rest.scaled(&-a.recip()));
-                row.constant = Q::zero();
-            }
-            None
-        } else {
-            defined
-        };
         let mut bounds = bounds;
         if defined.is_some() {
             // The value follows from the row. Here it is out of the way.
@@ -172,7 +152,6 @@ impl<'a> Model<'a> {
             defined,
             objective,
             constraints,
-            value,
             reading,
         })
     }
@@ -359,34 +338,38 @@ impl<'a> Model<'a> {
             })
             .collect();
         if self.defined.is_some() {
-            x[0] = self.sign * self.objective.value(&x)?.to_f64()?;
-        } else if let Some(value) = &self.value {
-            x[0] = value.value(&x)?.to_f64()?;
+            x[0] = self.sign * self.objective.value(&x)?.to_f64()? + 0.;
         }
         x.iter().all(|v| v.is_finite()).then_some(x)
     }
 
     /// The marginals of the rows and columns as the language reports them.
-    fn marginals(&self, x: &[f64], prices: &[f64]) -> Option<(Vec<f64>, Vec<f64>)> {
+    fn marginals(&self, x: &[f64], prices: &[f64], obj_scale: f64) -> Option<(Vec<f64>, Vec<f64>)> {
         let mut duals = vec![0.; self.p.rows.len()];
         if let Some((i, a)) = &self.defined {
             duals[*i] = a.recip().to_f64()?;
         }
         let clean = |v: f64, tol: f64| if v.abs() < tol { 0. } else { v };
+        let dual_tol = 1e-11 / obj_scale;
         for (c, &u) in self.constraints.iter().zip(prices) {
-            duals[c.row] = clean(-self.sign * c.side * u, 1e-11);
+            duals[c.row] = clean(-self.sign * c.side * u, dual_tol);
         }
         let mut reduced = vec![0.; x.len()];
+        let mut size = vec![0f64; x.len()];
         reduced[0] = 1.;
+        size[0] = 1.;
         for (r, &y) in self.p.rows.iter().zip(&duals) {
             if y != 0. {
                 for (&j, &g) in r.evaluate(x)?.gradient.iter() {
-                    reduced[j] -= y * g;
+                    let term = y * g;
+                    reduced[j] -= term;
+                    size[j] = size[j].max(term.abs());
                 }
             }
         }
-        for v in &mut reduced {
-            *v = clean(*v, 1e-10);
+        let red_tol = 1e-10 / obj_scale;
+        for (v, s) in reduced.iter_mut().zip(size) {
+            *v = clean(*v, red_tol.max(1e-12 * s));
         }
         let mut all = duals.iter().chain(&reduced);
         all.all(|v| v.is_finite()).then_some((duals, reduced))
@@ -510,7 +493,7 @@ pub(crate) fn linear(p: &Problem, s: &Solve) -> Result<Solution> {
     };
     if ms == 1 {
         let prices = m.prices(&places, &found.prices, obj_scale);
-        let Some((duals, reduced)) = m.marginals(&x, &prices) else {
+        let Some((duals, reduced)) = m.marginals(&x, &prices, obj_scale) else {
             (out.model_status, out.solve_status) = (12, 4);
             return Ok(out);
         };
@@ -1019,7 +1002,7 @@ fn solve_with_bounds(p: &Problem, s: &Solve, bounds: Vec<(f64, f64)>) -> Result<
                     out.message += &why;
                     (out.model_status, out.solve_status) = (7, 4);
                 }
-                if let Some((duals, reduced)) = m.marginals(&x, &prices) {
+                if let Some((duals, reduced)) = m.marginals(&x, &prices, obj_scale) {
                     (out.duals, out.reduced) = (duals, reduced);
                 }
             }

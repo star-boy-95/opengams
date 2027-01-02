@@ -207,6 +207,101 @@ fn linear_models_pass_the_checks_of_every_linear_solver() {
 }
 
 #[test]
+fn tiny_lp_objectives_solve_accurately_and_keep_marginals() {
+    for scale in [1e-4, 1e-6, 1e-8, 1e-9, 1e-10, 1e-11, 1e-12, 1e-14] {
+        let out = run_with(&format!(
+            "positive variables x, y; variable z; equations o, c;
+             o.. z =e= {scale}*x + {}*y; c.. x + y =g= 1;
+             model m/all/; solve m using lp min z;",
+            2. * scale
+        ));
+        let r = &out["solves"][0];
+        assert_eq!(r["model_status"], 1, "min {scale}: {out}");
+        assert_eq!(r["solve_status"], 1, "min {scale}: {out}");
+        let z = r["objective"].as_f64().unwrap();
+        assert!((z - scale).abs() <= 1e-6 * scale, "min {scale}: z={z}");
+        let dual_c = r["duals"][1].as_f64().unwrap();
+        let red_x = r["reduced_costs"][1].as_f64().unwrap();
+        let red_y = r["reduced_costs"][2].as_f64().unwrap();
+        assert!(
+            (dual_c - scale).abs() <= 1e-5 * scale,
+            "min {scale}: dual_c={dual_c}"
+        );
+        assert!(red_x.abs() <= 1e-5 * scale, "min {scale}: red_x={red_x}");
+        assert!(
+            (red_y - scale).abs() <= 1e-5 * scale,
+            "min {scale}: red_y={red_y}"
+        );
+    }
+    for scale in [1e-4, 1e-8, 1e-10, 1e-12, 1e-14] {
+        let out = run_with(&format!(
+            "positive variables x, y; variable z; equations o, c;
+             o.. z =e= {scale}*x + {}*y; c.. x + y =l= 1;
+             model m/all/; solve m using lp max z;",
+            2. * scale
+        ));
+        let r = &out["solves"][0];
+        assert_eq!(r["model_status"], 1, "max {scale}: {out}");
+        assert_eq!(r["solve_status"], 1, "max {scale}: {out}");
+        let z = r["objective"].as_f64().unwrap();
+        assert!((z - 2. * scale).abs() <= 1e-6 * scale, "max {scale}: z={z}");
+        let dual_c = r["duals"][1].as_f64().unwrap();
+        let red_x = r["reduced_costs"][1].as_f64().unwrap();
+        let red_y = r["reduced_costs"][2].as_f64().unwrap();
+        assert!(
+            (dual_c - 2. * scale).abs() <= 1e-5 * scale,
+            "max {scale}: dual_c={dual_c}"
+        );
+        assert!(
+            (red_x + scale).abs() <= 1e-5 * scale,
+            "max {scale}: red_x={red_x}"
+        );
+        assert!(red_y.abs() <= 1e-5 * scale, "max {scale}: red_y={red_y}");
+    }
+    // Additive constant with tiny linear terms, both min and max.
+    for (sense, op, expected_x, expected_y, expected_dual) in
+        [("min", "=g=", 1., 0., 1e-10), ("max", "=l=", 0., 1., 2e-10)]
+    {
+        let out = run_with(&format!(
+            "positive variables x, y; variable z; equations o, c;
+             o.. z =e= 1000 + 1e-10*x + 2e-10*y; c.. x + y {op} 1;
+             model m/all/; solve m using lp {sense} z;"
+        ));
+        let r = &out["solves"][0];
+        assert_eq!(r["model_status"], 1, "const {sense}: {out}");
+        assert_eq!(r["solve_status"], 1, "const {sense}: {out}");
+        let x = r["primal"][1].as_f64().unwrap();
+        let y = r["primal"][2].as_f64().unwrap();
+        assert!(
+            (x - expected_x).abs() < 1e-6 && (y - expected_y).abs() < 1e-6,
+            "const {sense}: x={x} y={y}"
+        );
+        let dual_c = r["duals"][1].as_f64().unwrap();
+        assert!(
+            (dual_c - expected_dual).abs() <= 1e-5 * expected_dual,
+            "const {sense}: dual_c={dual_c}"
+        );
+    }
+    // Exact zero optimal objective must still be confirmed.
+    for rows in [
+        "o.. z =e= 1e-10*x + 2e-10*y; c.. x + y =g= 0;",
+        "o.. z =e= 1e-10*x - 1e-10*y; c.. x - y =e= 0;",
+    ] {
+        let out = run_with(&format!(
+            "positive variables x, y; variable z; equations o, c; {rows}
+             model m/all/; solve m using lp min z;"
+        ));
+        let r = &out["solves"][0];
+        assert_eq!(r["model_status"], 1, "zero {rows}: {out}");
+        assert_eq!(r["solve_status"], 1, "zero {rows}: {out}");
+        assert!(
+            r["objective"].as_f64().is_some_and(|z| z.abs() < 1e-18),
+            "zero {rows}: {out}"
+        );
+    }
+}
+
+#[test]
 fn a_moved_point_is_measured_by_its_own_value() {
     // The point of the interior method is off by 1e-8 in x, which costs
     // millions. The gap allowed for that value would accept any z.

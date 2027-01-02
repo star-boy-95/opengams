@@ -322,6 +322,10 @@ pub struct Certificate {
 }
 impl Certificate {
     pub fn new(p: &Problem, maximize: bool, objective: f64) -> Option<Self> {
+        Self::at(p, maximize, objective, &[])
+    }
+
+    pub fn at(p: &Problem, maximize: bool, objective: f64, primal: &[f64]) -> Option<Self> {
         let mut rows = Vec::with_capacity(p.rows.len());
         for row in &p.rows {
             if row.sense == "n" {
@@ -360,7 +364,7 @@ impl Certificate {
             }
             bounds.push(r);
         }
-        let (tolerance, excess) = Self::gaps(p, objective)?;
+        let (tolerance, excess) = Self::gaps(p, objective, primal)?;
         Some(Self {
             rows,
             bounds,
@@ -372,14 +376,26 @@ impl Certificate {
         })
     }
 
-    fn gaps(p: &Problem, objective: f64) -> Option<(Q, Q)> {
+    fn gaps(p: &Problem, objective: f64, primal: &[f64]) -> Option<(Q, Q)> {
         let mut offset = None;
         let mut obj_rows = 0;
+        let mut terms = 0.0_f64;
         for row in p.rows.iter().filter(|row| row.sense != "n") {
-            if let Some(coef) = row.affine.as_ref()?.terms.get(&0) {
+            let affine = row.affine.as_ref()?;
+            if let Some(&coef) = affine.terms.get(&0) {
                 obj_rows += 1;
                 if row.sense == "e" {
                     offset = Some(row.rhs / coef);
+                }
+                for (&j, &a) in &affine.terms {
+                    if j != 0
+                        && let Some(&x) = primal.get(j)
+                    {
+                        let term = (a / coef * x).abs();
+                        if term.is_finite() {
+                            terms = terms.max(term);
+                        }
+                    }
                 }
             }
         }
@@ -390,11 +406,16 @@ impl Certificate {
         } else {
             objective
         };
-        let tol = abs
+        let unit = if obj_rows == 1 {
+            terms.max(adjusted.abs())
+        } else {
+            objective.abs()
+        }
+        .min(1.0);
+        let tol = (abs * unit)
             .max(rel * objective.abs())
-            .min(1e-6 * adjusted.abs().max(1.0));
-        let cost = objective - offset.unwrap_or(0.0);
-        let excess = 1e-6 * cost.abs().max(objective.abs()).max(1.0);
+            .min(1e-6 * adjusted.abs().max(unit));
+        let excess = 1e-6 * adjusted.abs().max(unit);
         Some((rational(tol)?, rational(excess)?))
     }
 
@@ -687,11 +708,45 @@ impl Certificate {
         Some(())
     }
 
+    /// For a defining objective row `c0*z + sum(a_j*x_j) + offset = 0`, return
+    /// `(signed_offset, max_{j!=0} |a_j/c0|)` so an exact zero-optimum bound
+    /// can tolerate solver noise scaled to the objective coefficients.
+    fn objective_info(&self) -> Option<(Q, Q)> {
+        let mut rows = self
+            .rows
+            .iter()
+            .filter(|r| r.sense != "n" && r.form.coefficients.contains_key(&0));
+        let (Some(row), None) = (rows.next(), rows.next()) else {
+            return None;
+        };
+        if row.sense != "e" {
+            return None;
+        }
+        let c0 = row.form.coefficients.get(&0).filter(|c| !c.is_zero())?;
+        let offset = -&self.sign * &row.form.offset / c0;
+        let scale = row
+            .form
+            .coefficients
+            .iter()
+            .filter(|&(&j, _)| j != 0)
+            .map(|(_, a)| (a / c0).abs())
+            .max()
+            .unwrap_or_else(Q::zero)
+            .min(Q::one());
+        Some((offset, scale))
+    }
+
     /// A small violation times a large price can move the objective far
     /// beyond its true optimum, so the gap counts on both sides.
     fn closes(&self, value: &Q, bound: &Q) -> bool {
         let gap = value - bound;
-        gap <= self.tolerance && gap >= -&self.excess
+        if gap <= self.tolerance && gap >= -&self.excess {
+            return true;
+        }
+        !self.strict
+            && self.objective_info().is_some_and(|(offset, scale)| {
+                *bound == offset && gap.abs() * Q::from_integer(1_000_000_000.into()) <= scale
+            })
     }
 
     pub fn lp(&self, p: &Problem, out: &mut Solution) -> Option<Q> {
@@ -709,7 +764,16 @@ impl Certificate {
         let x = self.vertex_point(&point, &out.duals)?;
         // Another point has another value. The gap that the first one may
         // have can be far too wide for it.
-        let moved = Self::new(p, self.sign.is_negative(), x.first()?.to_f64()?)?;
+        let moved_primal: Vec<f64> = x
+            .iter()
+            .map(|q| q.to_f64().filter(|v| v.is_finite()))
+            .collect::<Option<_>>()?;
+        let moved = Self::at(
+            p,
+            self.sign.is_negative(),
+            *moved_primal.first()?,
+            &moved_primal,
+        )?;
         let bound = moved.lower_bound(&x, &out.duals, None)?;
         if !moved.closes(&(&self.sign * x.first()?), &bound) {
             return None;
@@ -734,7 +798,11 @@ impl Certificate {
     fn update_gap(&mut self, p: &Problem, out: &Solution, x: &[Q]) -> Option<()> {
         let z = x.first()?.to_f64()?;
         if Some(z) != out.objective {
-            (self.tolerance, self.excess) = Self::gaps(p, z)?;
+            let primal: Vec<f64> = x
+                .iter()
+                .map(|q| q.to_f64().filter(|v| v.is_finite()))
+                .collect::<Option<_>>()?;
+            (self.tolerance, self.excess) = Self::gaps(p, z, &primal)?;
         }
         Some(())
     }
@@ -1026,10 +1094,125 @@ mod tests {
                 duals: vec![1.],
                 ..Default::default()
             };
-            let cert = Certificate::new(&p, true, z).unwrap();
+            let cert = Certificate::at(&p, true, z, &out.primal).unwrap();
             assert_eq!(cert.lp(&p, &mut out).is_some(), y == 1., "{:?}", out.primal);
             assert_eq!(out.objective, Some(if y == 1. { 1. } else { z }));
         }
+    }
+
+    #[test]
+    fn a_tiny_objective_cannot_hide_a_large_relative_gap() {
+        use crate::algebra::{Step::*, fold};
+        use crate::arithmetic::Op;
+        let col = |name: &str, lo| crate::generate::Column {
+            name: name.into(),
+            key: vec![],
+            integer: false,
+            initial: 0.,
+            lo,
+            up: f64::INFINITY,
+        };
+        let row = |name: &str, sense: &'static str, expression: Vec<crate::algebra::Step>, rhs| {
+            let (affine, folded) = fold(&expression, 1).unwrap();
+            crate::generate::Row {
+                name: name.into(),
+                key: vec![],
+                sense,
+                expression,
+                folded,
+                affine,
+                rhs,
+                level_shift: 0.,
+                line: 1,
+                pair: None,
+            }
+        };
+        let model = |c1: f64, c2: f64, constant: f64, sense: &'static str, rhs: f64| {
+            // z - c1*x - c2*y - constant = 0, x + y <=/>= rhs
+            let obj = vec![
+                Column(0),
+                Number(c1),
+                Column(1),
+                Binary(Op::Mul),
+                Number(c2),
+                Column(2),
+                Binary(Op::Mul),
+                Binary(Op::Add),
+                Number(constant),
+                Binary(Op::Add),
+                Binary(Op::Sub),
+            ];
+            let con = vec![
+                Column(1),
+                Column(2),
+                Binary(Op::Add),
+                Number(rhs),
+                Binary(Op::Sub),
+            ];
+            Problem {
+                cols: vec![col("z", f64::NEG_INFINITY), col("x", 0.), col("y", 0.)],
+                rows: vec![row("o", "e", obj, constant), row("c", sense, con, rhs)],
+                ..Default::default()
+            }
+        };
+        // Issue #223: min 1e-10*x + 2e-10*y, x + y >= 1 at suboptimal point z = 1.4957e-10.
+        let p = model(1e-10, 2e-10, 0., "g", 1.);
+        let bad = [
+            1.4957300211739463e-10,
+            0.5138351498327625,
+            0.49094743567058496,
+        ];
+        let cert = Certificate::at(&p, false, bad[0], &bad).unwrap();
+        let bound = decimal(1e-10).unwrap();
+        assert!(!cert.closes(&rational(bad[0]).unwrap(), &bound));
+        let mut out = Solution {
+            objective: Some(bad[0]),
+            primal: bad.to_vec(),
+            duals: vec![1., 1e-10],
+            levels: vec![0., bad[1] + bad[2]],
+            ..Default::default()
+        };
+        if cert.lp(&p, &mut out).is_some() {
+            assert!((out.objective.unwrap() - 1e-10).abs() <= 1e-16);
+        }
+
+        // Maximize: max 1e-10*x + 2e-10*y, x + y <= 1 at suboptimal point z = 1.5e-10.
+        let p_max = model(1e-10, 2e-10, 0., "l", 1.);
+        let bad_max = [1.5e-10, 0.5, 0.5];
+        let cert_max = Certificate::at(&p_max, true, bad_max[0], &bad_max).unwrap();
+        assert!(!cert_max.closes(
+            &(-rational(bad_max[0]).unwrap()),
+            &(-decimal(2e-10).unwrap())
+        ));
+
+        // Constant offset: min 1000 + 1e-10*x + 2e-10*y, x + y >= 1 at suboptimal point.
+        let p_const = model(1e-10, 2e-10, 1000., "g", 1.);
+        let bad_const = [1000. + 1.5e-10, 0.5, 0.5];
+        let cert_const = Certificate::at(&p_const, false, bad_const[0], &bad_const).unwrap();
+        assert!(!cert_const.closes(
+            &rational(bad_const[0]).unwrap(),
+            &(q(1000) + decimal(1e-10).unwrap()),
+        ));
+
+        // Tiny RHS with unit coefficients: min x + 2*y, x + y >= 1e-10 at suboptimal point.
+        let p_rhs = model(1., 2., 0., "g", 1e-10);
+        let bad_rhs = [1.5e-10, 0.5e-10, 0.5e-10];
+        let cert_rhs = Certificate::at(&p_rhs, false, bad_rhs[0], &bad_rhs).unwrap();
+        assert!(!cert_rhs.closes(&rational(bad_rhs[0]).unwrap(), &decimal(1e-10).unwrap()));
+
+        // Exact zero optimum must still be confirmed.
+        let p_zero = model(1e-10, 2e-10, 0., "g", 0.);
+        let zero = [0., 0., 0.];
+        let cert_zero = Certificate::at(&p_zero, false, 0., &zero).unwrap();
+        assert!(cert_zero.closes(&Q::zero(), &Q::zero()));
+        let mut out_zero = Solution {
+            objective: Some(0.),
+            primal: zero.to_vec(),
+            duals: vec![1., 0.],
+            levels: vec![0., 0.],
+            ..Default::default()
+        };
+        assert_eq!(cert_zero.lp(&p_zero, &mut out_zero), Some(Q::zero()));
     }
 
     #[test]
@@ -1046,7 +1229,7 @@ mod tests {
                     model_status: 1,
                     ..Solution::default()
                 };
-                let cert = Certificate::new(&p, true, z).unwrap();
+                let cert = Certificate::at(&p, true, z, &out.primal).unwrap();
                 let verdict = cert.mip(&p, &mut out, |_| Some(q(-1)), |_, _| None, |_, _| None);
                 assert_eq!(verdict == Some(true) && out.model_status == 1, y == 1.);
                 if y == 1. {
