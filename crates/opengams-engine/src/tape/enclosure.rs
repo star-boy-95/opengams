@@ -136,6 +136,11 @@ pub fn original(ops: &[Step], x: &[f64]) -> Option<[f64; 2]> {
     original_with(ops, x, |_, _| Some(None))
 }
 
+/// The directed evaluation alone: it may refuse a candidate, but never confirm one.
+pub(crate) fn directed(ops: &[Step], x: &[f64]) -> Option<[f64; 2]> {
+    evaluate(ops, x, None, false, |_, _| Some(None))
+}
+
 /// Include additional uncertainty at individual operations. Always
 /// retain the outward MPFR enclosure of the operation itself.
 pub(crate) fn original_with(
