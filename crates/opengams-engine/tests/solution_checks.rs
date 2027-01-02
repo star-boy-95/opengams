@@ -340,6 +340,150 @@ fn nlp_certification_counterexamples() {
     assert!(chain["objective"].as_f64().unwrap().abs() < 1e-8);
 }
 
+/// Right optima the certifier once withdrew. All of these programs are convex.
+#[test]
+fn right_optima_with_more_limits_than_columns_stay_confirmed() {
+    if !opengams_native::nonlinear::available() || !opengams_native::precise::available() {
+        return;
+    }
+    let solves = |source: &str| {
+        run(&Job {
+            source: source.into(),
+            ..Job::default()
+        })["solves"]
+            .as_array()
+            .unwrap()
+            .clone()
+    };
+    // The need takes every plant to its limit. Only one point is left.
+    let full = solves(
+        "set g /1*6/; variables q(g), z; q.lo(g) = 10; q.up(g) = 50 + 10*ord(g);
+         equations o, need;
+         o.. z =e= sum(g, (1 + 0.5*ord(g))*sqr(q(g)) + 20*q(g));
+         need.. sum(g, q(g)) =g= 510;
+         model m /all/; solve m using qcp min z;",
+    );
+    assert_eq!(full[0]["model_status"], 2, "every limit: {full:?}");
+    let z = full[0]["objective"].as_f64().unwrap();
+    assert!((z - 149_100.).abs() < 1e-3, "{z}");
+
+    // No ramp at all ties the periods together, and a ceiling on a second sum of
+    // squares of 1e6 binds. The solver leaves that sum open by more than 1e-6.
+    let tied = solves(
+        "set g /1*3/, t /1*6/, k /1*5/; scalar cap /inf/, low, high;
+         variables q(g,t), r, z; q.lo(g,t) = 20; q.up(g,t) = 260 - 30*ord(g);
+         equations o, rise(g,t), fall(g,t), need(t), d, top;
+         o.. z =e= sum((g,t), (0.1 + 0.03*ord(g))*sqr(q(g,t)) + (14 + ord(g))*q(g,t));
+         rise(g,t)$(ord(t) < 6).. q(g,t+1) - q(g,t) =l= 0;
+         fall(g,t)$(ord(t) < 6).. q(g,t) - q(g,t+1) =l= 0;
+         need(t).. sum(g, q(g,t)) =g= 400 + 25*ord(t);
+         d.. r =e= sum((g,t), (9 - 2*ord(g))*sqr(q(g,t)) - 3*q(g,t));
+         top.. r =l= cap;
+         model m /all/;
+         solve m using qcp min z; high = r.l; solve m using qcp min r; low = r.l;
+         loop(k, cap = low + (high - low)*ord(k)/5; solve m using qcp min z;);",
+    );
+    assert_eq!(tied.len(), 7);
+    for (n, s) in tied.iter().enumerate() {
+        assert_eq!(s["model_status"], 2, "tied periods, solve {}: {s}", n + 1);
+    }
+    let cost = |n: usize| tied[n]["objective"].as_f64().unwrap();
+    // A higher ceiling costs less, down to the cost without one.
+    assert!((3..7).all(|n| cost(n) < cost(n - 1)));
+    assert!((cost(6) - cost(0)).abs() < 1e-6 * cost(0));
+}
+
+/// Status and solver of programs the certifier once got wrong: infeasible ones it
+/// confirmed, and right optima it refused.
+#[test]
+fn small_contradictions_and_small_prices_keep_their_status() {
+    if !opengams_native::nonlinear::available() || !opengams_native::precise::available() {
+        return;
+    }
+    let status = |solver: &str, source: &str| {
+        let out = run(&Job {
+            source: format!("option nlp={solver}, qcp={solver}; {source}"),
+            ..Job::default()
+        });
+        out["solves"][0]["model_status"].as_i64().unwrap()
+    };
+    // The rows contradict each other by 1e-4 and by 9e-7. The repair of one row
+    // moves the contradiction into another, which is written in a smaller unit.
+    for source in [
+        "variables x, u, v, z; equations o, a, b; x.l = 4; v.l = 1e8; u.l = 1e8 + 4.0000978;
+         o.. z =e= sqr(x - 4); a.. 0.001*u - 0.001*v =l= 0.001*x; b.. u - v =g= x + 0.0001;
+         model m /all/; solve m using nlp min z;",
+        "variables x, w, z; equations o, a, b; w.lo = 1000; w.l = 1000; x.l = 1000 + 9e-7;
+         o.. z =e= x + w; a.. sqr(x) =l= 1e6; b.. x - 1e5*(w - 1000) =g= 1000 + 9e-7;
+         model m /all/; solve m using qcp min z;",
+    ] {
+        for solver in ["ipopt", "auglag"] {
+            assert_eq!(status(solver, source), 6, "{solver}: {source}");
+        }
+    }
+    let source = "variables x, u, v, z; equations o, a, b;
+         x.l = 18.66; u.l = 373342687.66000116; v.l = 373342669;
+         o.. z =e= sqr(x - 18.66) + 1e-8*sqr(v - 373342669);
+         a.. 0.001*(u - v - x) =l= 0; b.. u - v - x - 2.25389971159494e-6 =g= 0;
+         model m /all/; solve m using qcp min z;";
+    assert_eq!(status("ipopt", source), 6, "{source}");
+    // A contradiction below the rounding of fixed terms that cancel. The solver stops
+    // just short of the optimum, and nothing that holds all rows lies beside.
+    for gap in ["1e-11", "1e-13"] {
+        let source = format!(
+            "set g /1*5/; variables q(g), x, y, z; equations o, need, a, b;
+             q.lo(g) = 10; q.up(g) = 50 + 10*ord(g); x.lo = -1; x.up = 1; y.fx = 1;
+             o.. z =e= sum(g, (1 + 0.5*ord(g))*sqr(q(g)) + 20*q(g)); need.. sum(g, q(g)) =g= 400;
+             a.. 1e9*y - 1e9 + 0.000001*x =l= 0; b.. 1e9*y - 1e9 + 0.000001*x =g= {gap};
+             model m /all/; solve m using qcp min z;"
+        );
+        assert_ne!(status("ipopt", &source), 2, "{source}");
+    }
+    // A price far below the largest one still holds its column.
+    for (solvers, source) in [
+        (
+            &["ipopt", "auglag"][..],
+            "positive variable a; variables u, z; equations o, r;
+             a.up = 10; u.lo = -1e-5; u.up = 1e-5;
+             o.. z =e= 1e10*a + 0.5*u - 1e4*sqr(u); r.. a + u =g= 0;
+             model m /all/; solve m using qcp min z;",
+        ),
+        (
+            &["ipopt", "auglag"],
+            "positive variables a, b, c; variable z; equations o, r;
+             a.up = 10; b.up = 1e-5; c.up = 10;
+             o.. z =e= 1e10*a + 0.5*b - 1e4*sqr(b) + sqr(c - 1); r.. a + b + c =e= 1;
+             model m /all/; solve m using qcp min z;",
+        ),
+        (
+            &["ipopt"],
+            "positive variable a; variables b, z; equations o, r; b.lo = 1; b.up = 9; a.up = 13;
+             o.. z =e= -sqr(a) + 8*b; r.. a + 2*b =l= 2;
+             model m /all/; solve m using qcp min z;",
+        ),
+        (
+            &["auglag"],
+            "positive variable a; variables b, c, z; equations o, r;
+             b.lo = -2; b.up = 4; c.lo = 10;
+             o.. z =e= 4*a - a*b + 1e10*c; r.. a + c =g= 10;
+             model m /all/; solve m using nlp min z;",
+        ),
+        (
+            // Convex. The solver leaves a at 6e-17.
+            &["ipopt"],
+            "variables a, b, c, d, z; equations o, r1, r2; b.lo = 2;
+             o.. z =e= 2*sqr(a) - 8*a*b + 12*sqr(b) + 6*a*c - 4*b*c + 9*sqr(c) - 2*a*d + 4*b*d
+                 - 6*c*d + 5*sqr(d) + 36*a - 87*b + 66*c - 109*d;
+             r1.. 2*c + d =l= 10; r2.. 2*a - 2*b + c + d =l= 6;
+             model m /all/; solve m using qcp min z;",
+        ),
+    ] {
+        for solver in solvers {
+            assert_eq!(status(solver, source), 2, "{solver}: {source}");
+        }
+    }
+}
+
 #[test]
 fn power_of_two_scaling_and_permutation_metamorphic() {
     if !opengams_native::nonlinear::available() || !opengams_native::precise::available() {

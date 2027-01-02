@@ -9,6 +9,7 @@
 use super::{Candidate, Problem};
 use crate::algebra::Step;
 use crate::arithmetic::Op;
+use crate::generate::Row;
 
 /// What is certain about a function. Every field may be false although the
 /// property holds.
@@ -233,11 +234,13 @@ fn shape(p: &Problem, steps: &[Step]) -> Option<Shape> {
 /// so that it can only add to the bound.
 pub(super) fn convex(p: &Problem, c: &Candidate) -> bool {
     let rows = p.rows.iter().filter(|r| r.sense != "n");
-    rows.zip(&c.multipliers).all(|(row, &price)| {
-        price == 0.
-            || row.affine.is_some()
-            || shape(p, &row.folded).is_some_and(|s| if price > 0. { s.convex } else { s.concave })
-    })
+    rows.zip(&c.multipliers)
+        .all(|(row, &price)| price == 0. || row.affine.is_some() || bends(p, row, price > 0.))
+}
+
+/// Whether the row is convex, or concave if not `up`, on the range of its columns.
+pub(super) fn bends(p: &Problem, row: &Row, up: bool) -> bool {
+    shape(p, &row.folded).is_some_and(|s| if up { s.convex } else { s.concave })
 }
 
 #[cfg(test)]
