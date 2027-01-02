@@ -68,7 +68,6 @@ let workerGen = 0, runSeq = 0, busy = false;
 let baselineRun = null, discoveredForFingerprint = null;
 const resultUrls = [];
 const compareUrls = [];
-let progressEvents = [];
 
 function show(tag, text, parent = resultsEl) {
   const node = document.createElement(tag);
@@ -225,7 +224,6 @@ function progressSection(title, label, headings, before = null) {
 }
 
 function resetProgress() {
-  progressEvents = [];
   solveRows = [];
   solveCount = 0;
   solveView = timelineView = null;
@@ -266,12 +264,15 @@ function addSolve(ev) {
 
 // HiGHS starts the model again, so the solves heard so far will come again.
 function dropSolves(scenario) {
+  let dropped = 0;
   solveRows = solveRows.filter(entry => {
     if (!entry.pending || entry.scenario !== scenario) return true;
     entry.row.remove();
-    solveCount -= 1;
+    dropped = Math.max(dropped, entry.index);
     return false;
   });
+  // Rows beyond the limit of the table are counted too.
+  solveCount -= dropped;
   titleSolves();
 }
 
@@ -291,8 +292,7 @@ function settleSolves(accepted) {
 }
 
 function recordProgress(ev, stepIndex = 0, stepCount = 1) {
-  if (!progressEvents.length) progressLogEl.replaceChildren();
-  progressEvents.push(ev);
+  if (!timelineView) progressLogEl.replaceChildren();
   if (ev.phase === 'solver-load') dropSolves(ev.scenario || '');
   if (ev.phase === 'solve') addSolve(ev);
   if (!timelineView) timelineView = progressSection('Worker phase timeline', 'Worker phase timeline', ['Elapsed (ms)', 'Scenario', 'Phase', 'Detail']);
