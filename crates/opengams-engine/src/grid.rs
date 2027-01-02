@@ -380,6 +380,7 @@ impl Runtime<'_> {
                 .ok_or_else(|| Diagnostic::gap(s.line, "no result for synchronous collection"))?;
             answer.result.as_ref().map_err(Clone::clone)?;
             grid.collect(id)?;
+            self.has_pending_grid.set(!grid.pending.is_empty());
             drop(grid);
             self.flush_grid()?;
         }
@@ -423,6 +424,7 @@ impl Runtime<'_> {
                     ));
                 }
                 grid.collect(id)?;
+                self.has_pending_grid.set(!grid.pending.is_empty());
                 drop(grid);
                 return self.flush_grid();
             }
@@ -439,7 +441,9 @@ impl Runtime<'_> {
     pub(crate) fn flush_grid(&mut self) -> Result<()> {
         let grid = self.grid.get_mut();
         self.log.extend(grid.messages.drain(..));
-        for load in std::mem::take(&mut grid.pending) {
+        let pending = std::mem::take(&mut grid.pending);
+        self.has_pending_grid.set(false);
+        for load in pending {
             let a = load.answer;
             let result = a.result.as_ref().map_err(Clone::clone)?;
             self.accept(

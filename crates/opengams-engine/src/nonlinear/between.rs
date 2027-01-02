@@ -62,9 +62,15 @@ impl Between {
     /// The equation levels at the solution.
     pub(crate) fn levels(&self, p: &Problem) -> Vec<f64> {
         let model = self.model(p);
-        let precise = |r: &Row| r.middle(&self.x).filter(|_| self.refined());
+        // The exact value costs much more than the plain one. Plain levels do
+        // not need it.
         let each = model.rows.iter().map(|r| {
-            let at = precise(r).or_else(|| r.residual(&self.x).ok());
+            let exact = if self.refined() {
+                r.middle(&self.x)
+            } else {
+                None
+            };
+            let at = exact.or_else(|| r.residual(&self.x).ok());
             at.map_or(crate::arithmetic::UNDF, |v| v + r.rhs)
         });
         each.collect()

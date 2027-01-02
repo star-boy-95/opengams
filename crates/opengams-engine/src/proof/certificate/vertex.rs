@@ -180,6 +180,7 @@ mod tests {
             strict: true,
             tolerance: q(0),
             excess: q(0),
+            unit: None,
             small_problem: true,
         };
         assert_eq!(
@@ -233,6 +234,7 @@ mod tests {
             strict: true,
             tolerance: Q::zero(),
             excess: Q::zero(),
+            unit: None,
             small_problem: true,
         };
         let hint = [rational(4. / 3.).unwrap(), q(0), q(1)];
@@ -259,6 +261,7 @@ mod tests {
             strict: true,
             tolerance: Q::zero(),
             excess: Q::zero(),
+            unit: None,
             small_problem: true,
         };
         assert_eq!(cert.vertex_point(&[q(1)], &[0.]), None);

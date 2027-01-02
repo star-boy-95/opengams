@@ -68,6 +68,7 @@ pub struct Runtime<'a> {
     pub(crate) env: BTreeMap<String, Option<String>>,
     pub(crate) system: System,
     pub(crate) grid: std::cell::RefCell<crate::grid::Grid>,
+    pub(crate) has_pending_grid: std::cell::Cell<bool>,
     pub(crate) loads: usize,
     pub(crate) errorlevel: std::cell::Cell<i32>,
     pub(crate) jobs: crate::host::Jobs,
@@ -137,6 +138,7 @@ impl<'a> Runtime<'a> {
             errorlevel: Default::default(),
             jobs: Default::default(),
             grid: crate::grid::Grid::new(options).into(),
+            has_pending_grid: std::cell::Cell::new(false),
             loads: 0,
             solves: Vec::new(),
             solved: 0,
@@ -588,7 +590,7 @@ impl<'a> Runtime<'a> {
         };
         let one_to_one = plan.one_to_one(self, &target.args);
         let present = |key: &Key| match self.params.get(name) {
-            Some(p) => p.values.contains_key(key),
+            Some(p) => p.contains_key(key),
             None => self.set(name).is_some_and(|s| s.contains(key)),
         };
         let mut walk = crate::index::Walk::default();

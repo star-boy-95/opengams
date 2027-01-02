@@ -108,6 +108,19 @@ impl Set {
         {
             return index.contains(id);
         }
+        if self.elements.len() >= 16 {
+            let set = self.fast_members.get_or_init(|| {
+                let mut m = crate::store::FastSet::with_capacity_and_hasher(
+                    self.elements.len(),
+                    Default::default(),
+                );
+                for k in self.elements.keys() {
+                    m.insert(crate::store::InlineKey::from_slice(k));
+                }
+                m
+            });
+            return set.contains(key);
+        }
         self.elements.contains_key(key)
     }
 }

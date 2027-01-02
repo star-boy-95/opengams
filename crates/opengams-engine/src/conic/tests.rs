@@ -207,6 +207,188 @@ fn linear_models_pass_the_checks_of_every_linear_solver() {
 }
 
 #[test]
+fn tiny_lp_objectives_solve_accurately_and_keep_marginals() {
+    for scale in [1e-4, 1e-6, 1e-8, 1e-9, 1e-10, 1e-11, 1e-12, 1e-14] {
+        let out = run_with(&format!(
+            "positive variables x, y; variable z; equations o, c;
+             o.. z =e= {scale}*x + {}*y; c.. x + y =g= 1;
+             model m/all/; solve m using lp min z;",
+            2. * scale
+        ));
+        let r = &out["solves"][0];
+        assert_eq!(r["model_status"], 1, "min {scale}: {out}");
+        assert_eq!(r["solve_status"], 1, "min {scale}: {out}");
+        let z = r["objective"].as_f64().unwrap();
+        assert!((z - scale).abs() <= 1e-6 * scale, "min {scale}: z={z}");
+        let dual_c = r["duals"][1].as_f64().unwrap();
+        let red_x = r["reduced_costs"][1].as_f64().unwrap();
+        let red_y = r["reduced_costs"][2].as_f64().unwrap();
+        assert!(
+            (dual_c - scale).abs() <= 1e-5 * scale,
+            "min {scale}: dual_c={dual_c}"
+        );
+        assert!(red_x.abs() <= 1e-5 * scale, "min {scale}: red_x={red_x}");
+        assert!(
+            (red_y - scale).abs() <= 1e-5 * scale,
+            "min {scale}: red_y={red_y}"
+        );
+    }
+    for scale in [1e-4, 1e-8, 1e-10, 1e-12, 1e-14] {
+        let out = run_with(&format!(
+            "positive variables x, y; variable z; equations o, c;
+             o.. z =e= {scale}*x + {}*y; c.. x + y =l= 1;
+             model m/all/; solve m using lp max z;",
+            2. * scale
+        ));
+        let r = &out["solves"][0];
+        assert_eq!(r["model_status"], 1, "max {scale}: {out}");
+        assert_eq!(r["solve_status"], 1, "max {scale}: {out}");
+        let z = r["objective"].as_f64().unwrap();
+        assert!((z - 2. * scale).abs() <= 1e-6 * scale, "max {scale}: z={z}");
+        let dual_c = r["duals"][1].as_f64().unwrap();
+        let red_x = r["reduced_costs"][1].as_f64().unwrap();
+        let red_y = r["reduced_costs"][2].as_f64().unwrap();
+        assert!(
+            (dual_c - 2. * scale).abs() <= 1e-5 * scale,
+            "max {scale}: dual_c={dual_c}"
+        );
+        assert!(
+            (red_x + scale).abs() <= 1e-5 * scale,
+            "max {scale}: red_x={red_x}"
+        );
+        assert!(red_y.abs() <= 1e-5 * scale, "max {scale}: red_y={red_y}");
+    }
+    // Additive constant with tiny linear terms, both min and max.
+    for (sense, op, expected_x, expected_y, expected_dual) in
+        [("min", "=g=", 1., 0., 1e-10), ("max", "=l=", 0., 1., 2e-10)]
+    {
+        let out = run_with(&format!(
+            "positive variables x, y; variable z; equations o, c;
+             o.. z =e= 1000 + 1e-10*x + 2e-10*y; c.. x + y {op} 1;
+             model m/all/; solve m using lp {sense} z;"
+        ));
+        let r = &out["solves"][0];
+        assert_eq!(r["model_status"], 1, "const {sense}: {out}");
+        assert_eq!(r["solve_status"], 1, "const {sense}: {out}");
+        let x = r["primal"][1].as_f64().unwrap();
+        let y = r["primal"][2].as_f64().unwrap();
+        assert!(
+            (x - expected_x).abs() < 1e-6 && (y - expected_y).abs() < 1e-6,
+            "const {sense}: x={x} y={y}"
+        );
+        let dual_c = r["duals"][1].as_f64().unwrap();
+        assert!(
+            (dual_c - expected_dual).abs() <= 1e-5 * expected_dual,
+            "const {sense}: dual_c={dual_c}"
+        );
+    }
+    // Exact zero optimal objective must still be confirmed.
+    for rows in [
+        "o.. z =e= 1e-10*x + 2e-10*y; c.. x + y =g= 0;",
+        "o.. z =e= 1e-10*x - 1e-10*y; c.. x - y =e= 0;",
+    ] {
+        let out = run_with(&format!(
+            "positive variables x, y; variable z; equations o, c; {rows}
+             model m/all/; solve m using lp min z;"
+        ));
+        let r = &out["solves"][0];
+        assert_eq!(r["model_status"], 1, "zero {rows}: {out}");
+        assert_eq!(r["solve_status"], 1, "zero {rows}: {out}");
+        assert!(
+            r["objective"].as_f64().is_some_and(|z| z.abs() < 1e-18),
+            "zero {rows}: {out}"
+        );
+    }
+}
+
+#[test]
+fn a_zero_optimum_keeps_its_status() {
+    // The interior point misses zero by about 1e-10 of the costs.
+    for rows in [
+        "f..z=e=p+q; g..5*x+4*y+p-q=e=0.5;",
+        "f..z=e=0.01*p+0.01*q; g..5*x+4*y+p-q=e=0.5;",
+        "f..z=e=0.001*p+0.0025*q; g..5*x+4*y+p-q=e=0.5;",
+        "f..z=e=3*y; g..2*x+3*y=l=0.2;",
+        "f..z=g=0; g..2*x=g=0.6;",
+    ] {
+        let out = run_with(&format!(
+            "positive variables x, y, p, q; variable z; equations f, g; {rows}
+             model m/all/; solve m using lp min z;"
+        ));
+        let r = &out["solves"][0];
+        assert_eq!(r["model_status"], 1, "{rows} {out}");
+        assert_eq!(r["solve_status"], 1, "{rows} {out}");
+        let z = r["objective"].as_f64().unwrap();
+        assert!(z.abs() <= 1e-9, "{rows} {z}");
+    }
+}
+
+#[test]
+fn tiny_objectives_keep_their_status_with_highs() {
+    if !opengams_native::HAS_HIGHS {
+        return;
+    }
+    let solve = |source: &str| {
+        let mut out = run(&Job {
+            source: source.into(),
+            ..Job::default()
+        });
+        out["solves"][0].take()
+    };
+    for (constant, best) in [("", 1e-12), ("1000 +", 1000.000000000001)] {
+        let r = solve(&format!(
+            "option lp=highs; positive variables x, y; variable z; equations o, c;
+             o.. z =e= {constant} 1e-12*x + 2e-12*y; c.. x + y =g= 1;
+             model m/all/; solve m using lp min z;"
+        ));
+        assert_eq!(
+            (&r["model_status"], &r["solve_status"]),
+            (&json!(1), &json!(1)),
+            "{r}"
+        );
+        assert!(
+            (r["objective"].as_f64().unwrap() - best).abs() <= 1e-15 * best.max(1.),
+            "{r}"
+        );
+    }
+    // The automatic choice takes HiGHS for this many columns.
+    for choice in ["", "option lp=highs;"] {
+        let r = solve(&format!(
+            "{choice} set i/1*300/; positive variables x(i); variable z; equations o, c;
+             o.. z =e= sum(i, 1e-11*ord(i)*x(i)); c.. sum(i, x(i)) =g= 1;
+             model m/all/; solve m using lp min z;"
+        ));
+        assert_eq!(
+            (&r["model_status"], &r["solve_status"]),
+            (&json!(1), &json!(1)),
+            "{choice}"
+        );
+        assert_eq!(r["solver"], "highs", "{choice}");
+    }
+}
+
+#[test]
+fn a_constant_that_cancels_the_costs_allows_no_larger_gap() {
+    // 1e-6 of the 1,000 would allow 10,000 times the minimum.
+    for (costs, demand) in [
+        ("1e-7*x + 2e-7*y", "10000000001"),
+        ("x + 2*y", "1000.0000001"),
+    ] {
+        let mut out = run(&Job {
+            source: format!(
+                "option lp=clarabel; positive variables x, y; variable z; equations o, c;
+                 o.. z =e= {costs} - 1000; c.. x + y =g= {demand};
+                 model m/all/; solve m using lp min z;"
+            ),
+            ..Job::default()
+        });
+        let r = out["solves"][0].take();
+        let far = (r["objective"].as_f64().unwrap() - 1e-7).abs() > 2e-9;
+        assert!(r["model_status"] != 1 || !far, "{r}");
+    }
+}
+
+#[test]
 fn a_moved_point_is_measured_by_its_own_value() {
     // The point of the interior method is off by 1e-8 in x, which costs
     // millions. The gap allowed for that value would accept any z.
